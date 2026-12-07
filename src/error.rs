@@ -82,6 +82,9 @@ pub enum GwlinkdReason {
     /// 发布 ②：把中心派下的 agent 包环回推进网关包管理。
     #[orion_error(identity = "biz.warp.gwlinkd.agent_package")]
     AgentPackage,
+    /// 审批终端包下发：把中心派下的 `wist-approve` 三平台包环回推进网关审批终端包管理。
+    #[orion_error(identity = "biz.warp.gwlinkd.approver_package")]
+    ApproverPackage,
     /// 知识库包下发：把中心派下的 `wist-knowledge` 包落到投放目录并环回推进网关知识库。
     #[orion_error(identity = "biz.warp.gwlinkd.knowledge_package")]
     KnowledgePackage,

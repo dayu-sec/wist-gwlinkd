@@ -24,6 +24,7 @@ use orion_error::prelude::*;
 use wist_artifact::digest::{parse_digest, sha256_hex_bytes};
 use wist_artifact::source::{FETCH_TIMEOUT, MAX_ARTIFACT_BYTES, read_source_with_client};
 
+use crate::center::ArtifactClient;
 use crate::error::{UpgradeReason, UpgradeResult};
 use crate::target::{self, ArchVerdict, HostTarget};
 
@@ -46,7 +47,9 @@ pub struct ToolInstaller {
     /// 本机状态目录（备份与解包暂存都在其子目录里）。
     state_dir: PathBuf,
     /// 取制品的 HTTP 客户端（带信任锚 / 客户端证书 —— 自签的中心才拉得到）。
-    http: reqwest::Client,
+    ///
+    /// 存把手而非快照：安装器与驱动同寿，凭据续期后旧证书会被中心作废（见 [`ArtifactClient`]）。
+    http: ArtifactClient,
     /// 本机 target（架构护栏据它判「制品能否装本机」）。
     host: HostTarget,
     /// 是否**要求制品架构可校验且与本机一致**（缺省 `true`）。
@@ -60,12 +63,12 @@ impl ToolInstaller {
     pub fn new(
         binaries: BTreeMap<String, String>,
         state_dir: impl Into<PathBuf>,
-        http: reqwest::Client,
+        http: impl Into<ArtifactClient>,
     ) -> Self {
         Self {
             binaries,
             state_dir: state_dir.into(),
-            http,
+            http: http.into(),
             host: HostTarget::detect(),
             require_verified_arch: true,
         }
@@ -190,12 +193,14 @@ impl ToolInstaller {
             )));
         }
 
-        let bytes =
-            read_source_with_client(&self.http, artifact, MAX_ARTIFACT_BYTES, FETCH_TIMEOUT)
-                .await
-                .map_err(|err| {
-                    UpgradeReason::Artifact.err(format!("取制品失败 {artifact}: {err}"))
-                })?;
+        let bytes = read_source_with_client(
+            &self.http.get(),
+            artifact,
+            MAX_ARTIFACT_BYTES,
+            FETCH_TIMEOUT,
+        )
+        .await
+        .map_err(|err| UpgradeReason::Artifact.err(format!("取制品失败 {artifact}: {err}")))?;
 
         // **摘要校验**：解包覆盖前先核 —— 不符的字节绝不能拿去覆盖本机工具。
         let sha_note = verify_expected_digest(&bytes, artifact, expected_sha256, binary)?;

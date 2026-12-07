@@ -3,6 +3,28 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.26.0-alpha] - 2026-12-06
+
+### 新增（审批终端包下发）
+
+- 识别新计划动作 `push-approver-package`：gwlinkd 用 CA-S 客户端从中心取
+  `wist-approve` 三平台包，逐个校验摘要后落到投放目录，再环回
+  `POST /api/v1/gateway/approver-package` 交付网关托管。
+- 复用 Agent 包下发的取包 / 落盘 / 清理链路；新增 `ApproverPackage` 错误身份，
+  回执与任务日志能直接区分是审批终端包还是 agent 包。
+- 升级 `wist-control` 到 0.25（新增共享动作常量，避免字面量漂移）。
+
+### 修复 / 变更（取件客户端与自愈）
+
+- **凭据续期后取件不再用旧客户端证书**：`UpgradeDriver` / `ToolInstaller` 改存
+  `ArtifactClient` 把手，每次取件现读；续期重建 client 后主循环一次 `set` 即同步生效。
+  此前快照会一直用续期前的证书，表现为「状态上报 / 拉计划都正常，只有取包在 TLS 期失败」。
+- `doctor` 新增 `artifact.reachable`：用当前凭据真打一次制品路径，拿得到 HTTP 响应
+  （含 404）即通过，区分「中心可达」与「取件通道不可用」。
+- systemd unit 去掉 `StartLimitBurst`（失败 N 次会永久 `failed`），改用
+  `StartLimitIntervalSec=0` + `RestartSteps` / `RestartMaxDelaySec` 指数退避；
+  盘满 / 网络未就绪这类可恢复故障解除后服务能自己回来。
+
 ## [0.25.1-alpha] - 2026-11-16
 
 ### 修复

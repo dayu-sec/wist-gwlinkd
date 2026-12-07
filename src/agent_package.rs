@@ -76,7 +76,31 @@ impl AgentPackageClient {
     /// （容器可见）；`origin` = 中心镜像地址（**留痕**）；`package_sha256` = 中心给的期望摘要。
     /// 非 2xx → `Err`（含响应体，便于诊断）。
     pub async fn push(&self, items: &[AgentPackageItem<'_>]) -> CenterResult<()> {
-        let url = format!("{}/api/v1/gateway/agent-package", self.endpoint);
+        self.push_to("/api/v1/gateway/agent-package", "agent-package", items)
+            .await
+    }
+
+    /// 把**一批**（三平台）`wist-approve` 包交付给网关的「审批终端安装包」管理：
+    /// `POST /api/v1/gateway/approver-package`（环回，loopback-only）。
+    ///
+    /// 载荷与 [`Self::push`] 完全相同（网关侧复用同一个 artifacts 形状），差别只在
+    /// 端点与网关写入的存储（审批终端包不是内容寻址历史，而是每平台一行）。
+    pub async fn push_approver(&self, items: &[AgentPackageItem<'_>]) -> CenterResult<()> {
+        self.push_to(
+            "/api/v1/gateway/approver-package",
+            "approver-package",
+            items,
+        )
+        .await
+    }
+
+    async fn push_to(
+        &self,
+        path: &str,
+        label: &str,
+        items: &[AgentPackageItem<'_>],
+    ) -> CenterResult<()> {
+        let url = format!("{}{path}", self.endpoint);
         let payload = PushRequest {
             artifacts: items
                 .iter()
@@ -96,11 +120,11 @@ impl AgentPackageClient {
             .json(&payload)
             .send()
             .await
-            .source_raw_err(CenterReason::Http, "agent-package 请求失败")?;
+            .source_raw_err(CenterReason::Http, format!("{label} 请求失败"))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(CenterReason::Http.err(format!("agent-package 失败（{status}）：{body}")));
+            return Err(CenterReason::Http.err(format!("{label} 失败（{status}）：{body}")));
         }
         Ok(())
     }
@@ -178,6 +202,44 @@ mod tests {
             request.contains(
                 "\"package_url\":\"/packages/wist-agentd-0.1.9-aarch64-apple-darwin.tar.gz\""
             ),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"origin\":\"https://center.example/"),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"package_sha256\":\"sha256:3f9a1c0d\""),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"requested_by\":\"wist-gwlinkd\""),
+            "{request}"
+        );
+    }
+
+    /// 审批终端包下发：与 agent 包同一份载荷形状，只换环回端点。
+    #[tokio::test]
+    async fn push_approver_posts_to_the_approver_loopback_endpoint() {
+        let (endpoint, captured) = one_shot_capturing("200 OK", r#"{"packages":[]}"#).await;
+        let client = AgentPackageClient::new(endpoint);
+        client
+            .push_approver(&[AgentPackageItem {
+                platform: "aarch64-apple-darwin",
+                package_url: "/packages/wist-approve-v0.59.2-alpha-aarch64-apple-darwin.tar.gz",
+                origin: "https://center.example/api/v1/releases/artifact/wist-approve/v0.59.2-alpha/wist-approve-v0.59.2-alpha-aarch64-apple-darwin.tar.gz",
+                package_sha256: "sha256:3f9a1c0d",
+            }])
+            .await
+            .expect("push ok");
+
+        let request = captured.await.expect("request captured");
+        assert!(
+            request.starts_with("POST /api/v1/gateway/approver-package "),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"platform\":\"aarch64-apple-darwin\""),
             "{request}"
         );
         assert!(

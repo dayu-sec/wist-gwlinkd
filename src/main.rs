@@ -429,6 +429,10 @@ async fn run(
         .ok_or_else(|| GwlinkdReason::Identity.err("注册后仍无长期身份"))?;
     // 注册后所有网关面调用都走 **mTLS**（客户端证书认人）；续期后重建。
     let mut client = mtls_client(config, trust, &credential)?;
+    // 取制品的客户端用**把手**而不是快照：驱动 / 工具安装器活到进程结束，而续期会重建 client
+    // （旧证书中心侧作废）。快照的后果是「只有取包失败」——状态/拉计划/回执全都正常，
+    // 现场只看到取包报 `error sending request`（2026-11-16）。见 `center::ArtifactClient`。
+    let artifact_client = crate::center::ArtifactClient::new(client.artifact_http_client());
     // 规则发布命令中继：独立任务，短轮询 Center 命令队列并调用本机 wparse admin。
     // 任务内部自己重建 mTLS 客户端（证书轮换后旧客户端失效）。
     // 它会拿到状态回执里的**中心期望业务身份**（`desired`），本地落后时自己补齐 ——
@@ -513,7 +517,7 @@ async fn run(
     ))
     // ① 升级的取件也下沉到 gwlinkd：gops 不持中心信任，直接把中心地址交给它会在 HEAD 阶段
     // 报 `error sending request`（私有 CA）。装上制品客户端后，驱动先取到本地再给 gops 路径。
-    .with_artifact_client(client.artifact_http_client());
+    .with_artifact_client(artifact_client.clone());
     // 无状态工具目录（`[[upgrade.component]] install = "tool-copy"`）：装配进程内安装器。
     // 这类组件不经 gops 工程（也就绕开 `upgrade_project_dir` 前置），就地覆盖 `PATH` 上的二进制。
     let tool_binaries: BTreeMap<String, String> = config
@@ -539,7 +543,7 @@ async fn run(
         ToolInstaller::new(
             tool_binaries,
             config.state_dir.clone(),
-            client.artifact_http_client(),
+            artifact_client.clone(),
         )
         // 缺省要求制品架构可校验且与本机一致（错架构会静默报废工具）。
         .with_require_verified_arch(config.upgrade_tool_require_arch.unwrap_or(true)),
@@ -645,6 +649,8 @@ async fn run(
                 Ok(rebuilt) => {
                     client = rebuilt;
                     client_stale = false;
+                    // 取件把手跟着换（否则取包还用旧证书）；见 `center::ArtifactClient`。
+                    artifact_client.set(client.artifact_http_client());
                     log::info!("event=MtlsClientRebuilt gateway_id={}", config.gateway_id);
                 }
                 Err(err) => log::warn!(
@@ -698,6 +704,8 @@ async fn run(
                         Ok(rebuilt) => {
                             client = rebuilt;
                             client_stale = false;
+                            // 取件把手跟着换（否则取包还用旧证书）；见 `center::ArtifactClient`。
+                            artifact_client.set(client.artifact_http_client());
                         }
                         Err(err) => {
                             client_stale = true;
@@ -824,6 +832,32 @@ async fn run(
                                 None => {
                                     log::warn!(
                                         "event=KnowledgePackagePushSkipped reason=no_gateway_self_endpoint plan_id={:?}",
+                                        plan.plan_id
+                                    );
+                                    finish_plan(
+                                        config,
+                                        &client,
+                                        &plan,
+                                        "failed",
+                                        "本机未配置 gateway_self_endpoint（无法环回交付网关）"
+                                            .to_string(),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else if intent == PlanIntent::PushApproverPackage {
+                            // 「审批终端包下发」：环回把三平台 wist-approve 包写进网关审批终端包管理 ——
+                            // 不重建网关，审批人之后从网关取件。
+                            match &agent_package_client {
+                                Some(pusher) => {
+                                    drive_approver_package_push(config, &client, pusher, &plan)
+                                        .await
+                                }
+                                None => {
+                                    log::warn!(
+                                        "event=ApproverPackagePushSkipped reason=no_gateway_self_endpoint plan_id={:?}",
                                         plan.plan_id
                                     );
                                     finish_plan(
@@ -1177,6 +1211,7 @@ enum PlanIntent {
     Upgrade,
     PushAgentPackage,
     PushKnowledgePackage,
+    PushApproverPackage,
     Unsupported,
 }
 
@@ -1185,6 +1220,7 @@ fn plan_intent(action: &str) -> PlanIntent {
         wist_control::ACTION_UPGRADE => PlanIntent::Upgrade,
         wist_control::ACTION_PUSH_AGENT_PACKAGE => PlanIntent::PushAgentPackage,
         wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE => PlanIntent::PushKnowledgePackage,
+        wist_control::ACTION_PUSH_APPROVER_PACKAGE => PlanIntent::PushApproverPackage,
         _ => PlanIntent::Unsupported,
     }
 }
@@ -1234,22 +1270,76 @@ async fn finish_plan(
     }
 }
 
-/// 驱动一次「Agent 包下发」（发布 ②）：把中心派下的 agentd 包**环回**推进同机网关的包管理，再回报中心。
+/// 驱动一次包下发：把中心派下的包**环回**推进同机网关的管理面，再回报中心。
 ///
-/// 与 ① 不同：**不重建网关** —— 只把包交给网关，升不升由网关决定。与 ① 同款「一份计划只驱一次」：
-/// 不论成败都落游标（成败经回执让中心计划条目可见）；需要重来由管理面重派计划。
-/// 见设计 `edge/agent-package-push-to-gateways.md`。
+/// 与 ① 不同：**不重建网关**。与 ① 同款「一份计划只驱一次」：不论成败都落游标
+/// （成败经回执让中心计划条目可见）；需要重来由管理面重派计划。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackagePushKind {
+    Agent,
+    Approver,
+}
+
+impl PackagePushKind {
+    fn reason(self) -> GwlinkdReason {
+        match self {
+            Self::Agent => GwlinkdReason::AgentPackage,
+            Self::Approver => GwlinkdReason::ApproverPackage,
+        }
+    }
+
+    fn task_kind(self) -> &'static str {
+        match self {
+            Self::Agent => "push-agent-package",
+            Self::Approver => "push-approver-package",
+        }
+    }
+
+    fn pushed_event(self) -> &'static str {
+        match self {
+            Self::Agent => "AgentPackagePushed",
+            Self::Approver => "ApproverPackagePushed",
+        }
+    }
+
+    fn failed_event(self) -> &'static str {
+        match self {
+            Self::Agent => "AgentPackagePushFailed",
+            Self::Approver => "ApproverPackagePushFailed",
+        }
+    }
+}
+
 async fn drive_agent_package_push(
     config: &Config,
     client: &CenterClient,
     pusher: &AgentPackageClient,
     plan: &wist_control::GatewayUpgradePlan,
 ) {
+    drive_package_push(config, client, pusher, plan, PackagePushKind::Agent).await;
+}
+
+async fn drive_approver_package_push(
+    config: &Config,
+    client: &CenterClient,
+    pusher: &AgentPackageClient,
+    plan: &wist_control::GatewayUpgradePlan,
+) {
+    drive_package_push(config, client, pusher, plan, PackagePushKind::Approver).await;
+}
+
+async fn drive_package_push(
+    config: &Config,
+    client: &CenterClient,
+    pusher: &AgentPackageClient,
+    plan: &wist_control::GatewayUpgradePlan,
+    kind: PackagePushKind,
+) {
     let plan_id = plan.plan_id.clone().unwrap_or_else(|| "plan".to_string());
     let to_version = plan.to_version.clone().unwrap_or_default();
     let task = TaskLog::create(
         &config.state_dir,
-        "push-agent-package",
+        kind.task_kind(),
         &plan_id,
         serde_json::json!({
             "to_version": to_version,
@@ -1261,8 +1351,8 @@ async fn drive_agent_package_push(
     if let Some(task) = &task {
         task.event("run.start", None);
     }
-    let (status, mut detail) = match target_artifacts(plan) {
-        Ok(targets) => match deliver_agent_package(config, client, pusher, &targets).await {
+    let (status, mut detail) = match target_artifacts_for(plan, kind.reason()) {
+        Ok(targets) => match deliver_package_batch(config, client, pusher, &targets, kind).await {
             Ok(()) => {
                 let platforms = targets
                     .iter()
@@ -1270,13 +1360,15 @@ async fn drive_agent_package_push(
                     .collect::<Vec<_>>()
                     .join(",");
                 log::info!(
-                    "event=AgentPackagePushed plan_id={plan_id} platforms={platforms} to_version={to_version}"
+                    "event={} plan_id={plan_id} platforms={platforms} to_version={to_version}",
+                    kind.pushed_event()
                 );
                 ("done", String::new())
             }
             Err(err) => {
                 log::error!(
-                    "event=AgentPackagePushFailed plan_id={plan_id} error={}",
+                    "event={} plan_id={plan_id} error={}",
+                    kind.failed_event(),
                     chain_one_line(&err)
                 );
                 ("failed", err.to_string())
@@ -1573,8 +1665,16 @@ fn align_existing_drop_files(_dir: &Path, _file_mode: u32) {}
 /// 目标平台集合（发布 ②）：优先契约的 `artifacts`（**多平台**，中心给该版本全部平台）；
 /// 为空时回落到单值 `artifact_url` + 摘要 + **本机平台**（旧中心 / ① 语义，兼容）。
 /// 三样缺一不可，缺则报出可读原因。
+#[cfg(test)]
 fn target_artifacts(
     plan: &wist_control::GatewayUpgradePlan,
+) -> GwlinkdResult<Vec<(String, String, String)>> {
+    target_artifacts_for(plan, GwlinkdReason::AgentPackage)
+}
+
+fn target_artifacts_for(
+    plan: &wist_control::GatewayUpgradePlan,
+    reason: GwlinkdReason,
 ) -> GwlinkdResult<Vec<(String, String, String)>> {
     if !plan.artifacts.is_empty() {
         return Ok(plan
@@ -1592,14 +1692,14 @@ fn target_artifacts(
     let artifact_url = plan
         .artifact_url
         .clone()
-        .ok_or_else(|| GwlinkdReason::AgentPackage.err("中心未派生制品地址（该版本未发布？）"))?;
+        .ok_or_else(|| reason.clone().err("中心未派生制品地址（该版本未发布？）"))?;
     let artifact_sha256 = plan
         .artifact_sha256
         .clone()
-        .ok_or_else(|| GwlinkdReason::AgentPackage.err("中心未带制品摘要（artifact_sha256）"))?;
+        .ok_or_else(|| reason.clone().err("中心未带制品摘要（artifact_sha256）"))?;
     let platform = wist_gwlinkd::target::HostTarget::detect()
         .target_triple()
-        .ok_or_else(|| GwlinkdReason::AgentPackage.err("认不出本机平台（target-triple）"))?;
+        .ok_or_else(|| reason.err("认不出本机平台（target-triple）"))?;
     Ok(vec![(platform, artifact_url, artifact_sha256)])
 }
 
@@ -1611,18 +1711,20 @@ fn target_artifacts(
 ///
 /// **清理（无论成败）**：最后按数量清旧（best-effort）—— 失败也清，免得反复失败把投放目录撑爆；
 /// 保留数**不低于本批目标数**，绝不误清刚落的文件。
-async fn deliver_agent_package(
+async fn deliver_package_batch(
     config: &Config,
     client: &CenterClient,
     pusher: &AgentPackageClient,
     targets: &[(String, String, String)],
+    kind: PackagePushKind,
 ) -> GwlinkdResult<()> {
     let drop_dir = config
         .agent_package_drop_dir
         .as_deref()
         .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(|| {
-            GwlinkdReason::AgentPackage.err("未配置 agent_package_drop_dir（② 投放目录）")
+            kind.reason()
+                .err("未配置 agent_package_drop_dir（② 投放目录）")
         })?;
     let container_dir = config
         .agent_package_container_dir
@@ -1630,12 +1732,12 @@ async fn deliver_agent_package(
         .map(str::trim)
         .filter(|dir| !dir.is_empty())
         .ok_or_else(|| {
-            GwlinkdReason::AgentPackage
+            kind.reason()
                 .err("未配置 agent_package_container_dir（网关容器路径前缀）")
         })?;
     // 网关只接受 `https://` 或**容器内绝对路径**；相对路径会被直接拒（且报错点在网关，不好定位）。
     if !container_dir.starts_with('/') {
-        return Err(GwlinkdReason::AgentPackage.err(format!(
+        return Err(kind.reason().err(format!(
             "agent_package_container_dir 必须是网关容器内的绝对路径（当前：{container_dir}）"
         )));
     }
@@ -1654,19 +1756,19 @@ async fn deliver_agent_package(
             )
             .await
             .map_err(|err| {
-                GwlinkdReason::AgentPackage
+                kind.reason()
                     .err(format!("取包失败 {platform} {artifact_url}: {err}"))
             })?;
 
             // 摘要校验：不符即拒，绝不把错内容交付网关。
             let expected = wist_artifact::digest::parse_digest(artifact_sha256).map_err(|err| {
-                GwlinkdReason::AgentPackage.err(format!(
+                kind.reason().err(format!(
                     "中心给的摘要形态不对（{platform} {artifact_sha256}）：{err}"
                 ))
             })?;
             let actual = wist_artifact::digest::sha256_hex_bytes(&bytes);
             if actual != expected {
-                return Err(GwlinkdReason::AgentPackage.err(format!(
+                return Err(kind.reason().err(format!(
                     "制品摘要不符（{platform}）：期望 {expected}，实得 {actual}"
                 )));
             }
@@ -1679,7 +1781,7 @@ async fn deliver_agent_package(
             write_drop_file(drop_dir, &filename, bytes)
                 .await
                 .source_err(
-                    GwlinkdReason::AgentPackage,
+                    kind.reason(),
                     format!("写投放文件失败 {}", drop_path.display()),
                 )?;
 
@@ -1704,7 +1806,10 @@ async fn deliver_agent_package(
                 },
             )
             .collect();
-        pusher.push(&items).await?;
+        match kind {
+            PackagePushKind::Agent => pusher.push(&items).await?,
+            PackagePushKind::Approver => pusher.push_approver(&items).await?,
+        }
         Ok::<(), GwlinkdError>(())
     }
     .await;
@@ -3489,6 +3594,10 @@ mod tests {
         assert_eq!(
             plan_intent(wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE),
             PlanIntent::PushKnowledgePackage
+        );
+        assert_eq!(
+            plan_intent(wist_control::ACTION_PUSH_APPROVER_PACKAGE),
+            PlanIntent::PushApproverPackage
         );
         for unknown in ["", "push-strategy-package", "upgrade ", "UPGRADE"] {
             assert_eq!(

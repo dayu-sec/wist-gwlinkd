@@ -3,6 +3,10 @@
 //! 关键取舍（与 `wist-agentd/src/service/systemd.rs` 同形）：
 //! - `Type=simple` + 前台进程：gwlinkd 不做 double-fork，PID 1 直接跟踪主进程。
 //! - `Restart=always`：正常/异常退出都拉起；`systemctl stop` 不触发重启。
+//! - 重启风暴靠**指数退避**压，不靠 start limit：`StartLimitIntervalSec=0` 关掉「失败 N 次即标
+//!   `failed` 并永久放弃拉起」，再用 `RestartSteps` / `RestartMaxDelaySec` 把间隔从 `RestartSec`
+//!   指数拉到上限。磁盘满 / 网络未就绪这类**可恢复的外部故障**解除后必须能自己回来
+//!   （与 `wist-agentd` 同一取舍，见 wist-agentd issue #47）。
 //! - `Environment=WIST_GWLINKD_CONFIG=<绝对路径>`：配置走**单个绝对文件路径**（工作目录不确定，
 //!   不能用相对的 `gwlinkd.toml`）。
 //! - `KillMode=control-group` + `TimeoutStopSec=30`：停止时把进程组一起收走。
@@ -36,9 +40,11 @@ pub fn unit_text(spec: &ServiceSpec) -> String {
     text.push_str("Documentation=https://github.com/dayu-sec/wist-gwlinkd\n");
     text.push_str("After=network-online.target\n");
     text.push_str("Wants=network-online.target\n");
-    // 单实例锁冲突（前任未退出）会快速失败，这里限流避免重启风暴刷满 journal。
-    text.push_str("StartLimitIntervalSec=60\n");
-    text.push_str("StartLimitBurst=10\n");
+    // 关掉 start limit：`StartLimitBurst` 配 `Restart=always` 的语义是「限流窗口内失败 N 次 →
+    // 标 `failed` → **永久放弃拉起**」，只能人工 `reset-failed`。但它假定失败都是配置写错；
+    // 真正高频的是盘满 / 网络未就绪这类可恢复的外部故障，故障解除后服务应该自己回来。
+    // 退避交给 [Service] 的 `RestartSteps` / `RestartMaxDelaySec`。
+    text.push_str("StartLimitIntervalSec=0\n");
     text.push('\n');
     text.push_str("[Service]\n");
     text.push_str("Type=simple\n");
@@ -80,6 +86,11 @@ pub fn unit_text(spec: &ServiceSpec) -> String {
     }
     text.push_str("Restart=always\n");
     text.push_str("RestartSec=5\n");
+    // 5s→10s→20s→40s→60s 后封顶：既压住重启风暴，又不会永久放弃（故障解除后最迟 60s 自己起来）。
+    // systemd < 254 忽略这两项、退化成固定 5s 重试（仍能自愈，只是日志更吵）。无条件渲染是因为
+    // `unit_text` 是纯函数（`service print` 会在没有 systemd 的机器上跑）。
+    text.push_str("RestartSteps=5\n");
+    text.push_str("RestartMaxDelaySec=60\n");
     text.push_str("KillSignal=SIGTERM\n");
     text.push_str("KillMode=control-group\n");
     text.push_str("TimeoutStopSec=30\n");
@@ -245,6 +256,76 @@ mod tests {
             )),
             "unit 未带上 HOME（HOME 类占位不会展开）：\n{text}"
         );
+    }
+
+    /// 把渲染出的 unit 按 `[section]` 切分，返回该节的有效指令行（跳过注释与空行）。
+    /// systemd 对「放错节的键」只报 `Unknown key` 警告然后忽略，所以关键项必须按节断言。
+    fn section_lines<'a>(text: &'a str, section: &str) -> Vec<&'a str> {
+        let mut current = String::new();
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(name) = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                current = name.to_string();
+                continue;
+            }
+            if current == section && !trimmed.is_empty() && !trimmed.starts_with('#') {
+                lines.push(trimmed);
+            }
+        }
+        lines
+    }
+
+    /// 回归（wist-agentd issue #47 同一个 bug）：`StartLimitBurst` + `Restart=always` 会在外部故障
+    /// （磁盘满 / 网络未就绪）反复失败后把 unit 永久标成 `failed`，故障解除也不会回来。
+    #[test]
+    fn the_unit_backs_off_instead_of_giving_up() {
+        // 重启策略与作用域无关（system / user 共用同一段渲染），两边都盯。
+        for scope in [ServiceScope::System, ServiceScope::User] {
+            let spec = ServiceSpec::new(
+                scope,
+                PathBuf::from("/usr/local/bin/wist-gwlinkd"),
+                PathBuf::from("/etc/wist-gwlinkd/gwlinkd.toml"),
+            );
+            let text = unit_text(&spec);
+
+            let unit = section_lines(&text, "Unit");
+            assert!(
+                unit.contains(&"StartLimitIntervalSec=0"),
+                "[{scope:?}] [Unit] 缺少 StartLimitIntervalSec=0：\n{text}"
+            );
+            assert_eq!(
+                unit.iter()
+                    .filter(|line| line.starts_with("StartLimit"))
+                    .count(),
+                1,
+                "[{scope:?}] 只能有一条 start limit 设置：\n{text}"
+            );
+            assert!(
+                !text.contains("StartLimitBurst"),
+                "[{scope:?}] 任何 start limit 都意味着「失败 N 次即放弃拉起」：\n{text}"
+            );
+
+            let service = section_lines(&text, "Service");
+            for expected in [
+                "Restart=always",
+                "RestartSec=5",
+                "RestartSteps=5",
+                "RestartMaxDelaySec=60",
+            ] {
+                assert!(
+                    service.contains(&expected),
+                    "[{scope:?}] [Service] 缺少 {expected}：\n{text}"
+                );
+            }
+            assert!(
+                !service.iter().any(|line| line.starts_with("StartLimit")),
+                "[{scope:?}] StartLimit* 写在 [Service] 里不会生效：\n{text}"
+            );
+        }
     }
 
     #[test]

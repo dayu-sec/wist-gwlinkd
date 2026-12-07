@@ -123,6 +123,7 @@ pub fn diagnose(config: &Config) -> Report {
         upgrade_check(config),
         upgrade_tools_check(config),
         reachability_check(config),
+        artifact_reachable_check(config),
     ];
     Report { checks }
 }
@@ -854,6 +855,101 @@ fn probe_once(endpoint: &str, trust: &Path, identity_pem: Option<&str>, gateway_
     probe_get(&client, url, gateway_id)
 }
 
+/// 取件通道自检：用**当前凭据**的 mTLS 客户端去取一次制品路径。
+///
+/// 为什么不能只看 `center.reachable`：这两条路可以**一条通一条不通**。2026-11-16 现场就是——
+/// 状态上报 / 拉计划 / 回执全正常，唯独取包在连接/TLS 层被拒（`error sending request`，
+/// 连 HTTP 状态都没有），而「中心可达」是绿的；直到下一次升级才暴露。
+///
+/// 探针取一个**必然不存在**的制品（`__probe__`）：只要拿得到 HTTP 响应（哪怕 404），
+/// 就说明「TCP → TLS → 客户端证书被接受」这一关是通的；拿不到响应才是问题。
+fn artifact_reachable_check(config: &Config) -> Check {
+    let endpoint = config.control_center_endpoint.trim();
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return Check::ok(
+            "artifact.reachable",
+            "未配置中心 endpoint（跳过取件自检）",
+            endpoint.to_string(),
+        );
+    }
+    let Some(credential) = state::load_credential(config.identity_dir()) else {
+        // 还没注册：取件只需公共根（中心制品面不鉴权），用无身份客户端探测。
+        return probe_artifact_path(config, endpoint, None, false);
+    };
+    let local_expired = credential.seconds_remaining() <= 0;
+    probe_artifact_path(
+        config,
+        endpoint,
+        Some(credential.identity_pem()),
+        local_expired,
+    )
+}
+
+/// 真打一次制品路径（阻塞客户放到专用线程，与 [`reachability_check`] 同口径）。
+fn probe_artifact_path(
+    config: &Config,
+    endpoint: &str,
+    identity_pem: Option<String>,
+    local_expired: bool,
+) -> Check {
+    let url = format!(
+        "{}/api/v1/releases/artifact/__probe__/0.0.0/__probe__.tar.gz",
+        endpoint.trim_end_matches('/')
+    );
+    let probe = {
+        let trust = config.trust_bundle.clone();
+        std::thread::spawn(move || {
+            let client = match probe_client(Some(&trust), identity_pem.as_deref()) {
+                Ok(client) => client,
+                Err(probe) => return probe,
+            };
+            probe_get_plain(&client, url)
+        })
+        .join()
+        .unwrap_or_else(|_| Probe::Transport("探测线程 panic".to_string()))
+    };
+    match probe {
+        Probe::Response { status, .. } => Check::ok(
+            "artifact.reachable",
+            "取件通道可用",
+            format!("{endpoint}（HTTP {status}；探针路径不存在，有响应即通）"),
+        ),
+        Probe::ClientBuild(reason) => Check::fail(
+            "artifact.reachable",
+            "无法构造取件客户端",
+            reason,
+            "检查 trust_bundle 与客户端身份（credential.json）",
+        ),
+        Probe::Transport(reason) => {
+            let detail = format!("{endpoint}: {}", truncate_one_line(&reason, 300));
+            let hint = if local_expired {
+                "本机客户端证书已过期：到中心重置该实例后重新接入"
+            } else {
+                "取件客户端连不上中心：重启 wist-gwlinkd 让取件客户端重建（凭据轮换后未刷新就会这样）；\
+                 仍不行再核网络 / 证书"
+            };
+            Check::fail(
+                "artifact.reachable",
+                "取件通道不可用（TCP/TLS 失败）",
+                detail,
+                hint,
+            )
+        }
+    }
+}
+
+/// 同 [`probe_get`]，但**不带** `gateway_id` 查询参数（制品面不看它）。
+fn probe_get_plain(client: &reqwest::blocking::Client, url: String) -> Probe {
+    match client.get(url).send() {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let body = truncate_one_line(&response.text().unwrap_or_default(), 200);
+            Probe::Response { status, body }
+        }
+        Err(err) => Probe::Transport(error_chain_one_line(&err)),
+    }
+}
+
 /// 建阻塞探测客户端：信任锚（**存在才加** —— 没有就回落系统根）+ 可选客户端身份。
 fn probe_client(
     trust: Option<&Path>,
@@ -1003,6 +1099,64 @@ mod tests {
             status_of(&diagnose(&config(&dir)), "credential.local"),
             Status::Warn
         );
+    }
+
+    // ---- 取件通道自检 ----
+
+    /// 起一个只回一次响应的本地 HTTP 桩（任何请求都回 `status_line` 后断开）。
+    fn serve_once(status_line: &'static str) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            }
+        });
+        port
+    }
+
+    /// 探针取的是**必然不存在**的制品，所以 404 是**通过**：能拿到 HTTP 响应就说明
+    /// TCP / TLS / 客户端证书这一关都过了。只有拿不到响应才是问题。
+    #[test]
+    fn an_artifact_probe_passes_on_any_http_response() {
+        let dir = temp_dir("artifact-ok");
+        let port = serve_once("404 Not Found");
+        let mut cfg = config(&dir);
+        cfg.control_center_endpoint = format!("http://127.0.0.1:{port}");
+        let check = artifact_reachable_check(&cfg);
+        assert_eq!(check.status, Status::Ok, "{}", check.detail);
+        assert!(check.detail.contains("404"), "{}", check.detail);
+    }
+
+    /// 连不上就是取件通道不可用：提示要说「重启让取件客户端重建」——
+    /// 现场那次凭据轮换后没刷新客户端，正是这个形状。
+    #[test]
+    fn an_unreachable_artifact_path_fails_the_fetch_check() {
+        let dir = temp_dir("artifact-down");
+        let mut cfg = config(&dir);
+        // 端口 1 上没有监听者：立刻 connection refused，不会拖慢测试。
+        cfg.control_center_endpoint = "http://127.0.0.1:1".into();
+        let check = artifact_reachable_check(&cfg);
+        assert_eq!(check.name, "artifact.reachable");
+        assert_eq!(check.status, Status::Fail);
+        let hint = check.hint.clone().unwrap_or_default();
+        assert!(hint.contains("重启 wist-gwlinkd"), "{hint}");
+    }
+
+    /// endpoint 都不成立时跳过这一项，不重复报同一个配置问题。
+    #[test]
+    fn the_artifact_check_skips_without_a_usable_endpoint() {
+        let dir = temp_dir("artifact-skip");
+        let mut cfg = config(&dir);
+        cfg.control_center_endpoint = "center.example".into();
+        let check = artifact_reachable_check(&cfg);
+        assert_eq!(check.status, Status::Ok);
+        assert!(check.title.contains("跳过"), "{}", check.title);
     }
 
     // ---- 中心可达性：握手期失败的归类 ----

@@ -4,6 +4,7 @@
 //! （客户端证书），取代旧的对称 bearer `rt_`；wire 类型全部来自 `wist-control`（模型生成）。
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orion_error::prelude::*;
@@ -101,6 +102,49 @@ impl WparseCommand {
     /// 是否控制类命令（不走 wparse 管理面）。
     pub fn is_control(&self) -> bool {
         self.kind != "proxy"
+    }
+}
+
+/// 取制品用的 HTTP 客户端**把手**（而不是 client 快照）。
+///
+/// **为什么是把手**：凭据续期会重建 client（旧客户端证书在中心侧作废）。升级驱动与工具安装器
+/// 在进程启动时装配、活到进程结束 —— 直接存 `reqwest::Client` 就会一直用**续期前**的证书：
+/// 状态上报 / 拉计划 / 回执走新 client 一切正常，唯独「取包」在 TLS 握手期被中心拒，reqwest 报
+/// `error sending request`（且不带原因）。2026-11-16 现场即此：13:45 升级成功 → 14:18 续期
+/// （`event=CredentialRenewed`）→ 17:06 起每次取包必失败，重试也一样。
+///
+/// 所以长生命周期组件拿 [`ArtifactClient`]，续期后由主循环 [`ArtifactClient::set`] 一次，两边同步生效。
+#[derive(Clone, Debug)]
+pub struct ArtifactClient(Arc<Mutex<reqwest::Client>>);
+
+impl ArtifactClient {
+    /// 以当前 client 建把手。
+    pub fn new(client: reqwest::Client) -> Self {
+        Self(Arc::new(Mutex::new(client)))
+    }
+
+    /// 当前 client 的**克隆句柄**：reqwest 的 `Client` 克隆共享底层连接池，很便宜。
+    ///
+    /// 锁只在克隆时持有一瞬（不跨 await）- 每次取件读一次，续期后立刻生效。
+    pub fn get(&self) -> reqwest::Client {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 换 client（续期 / 重建后调用）。
+    pub fn set(&self, client: reqwest::Client) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = client;
+    }
+}
+
+impl From<reqwest::Client> for ArtifactClient {
+    fn from(client: reqwest::Client) -> Self {
+        Self::new(client)
     }
 }
 
@@ -518,6 +562,38 @@ mod tests {
             }
         });
         (format!("http://{addr}"), rx)
+    }
+
+    /// 取件把手：`set` 之后 `get()` 立刻是新 client（凭据续期场景）。
+    #[tokio::test]
+    async fn an_artifact_client_handle_swaps_the_underlying_client() {
+        // 旧 client：取不了件（模拟续期前、已被中心作废的那一份）。
+        let stale = reqwest::Client::builder()
+            .https_only(true)
+            .build()
+            .expect("client");
+        let handle = ArtifactClient::new(stale);
+        let url = one_shot_server("200 OK", "payload").await;
+
+        let failed = wist_artifact::source::read_source_with_client(
+            &handle.get(),
+            &url,
+            1 << 20,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(failed.is_err(), "旧 client 不该取得到");
+
+        handle.set(reqwest::Client::new());
+        let bytes = wist_artifact::source::read_source_with_client(
+            &handle.get(),
+            &url,
+            1 << 20,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("换过 client 后应取到");
+        assert_eq!(bytes, b"payload");
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
-use crate::center::CenterClient;
+use crate::center::{ArtifactClient, CenterClient};
 use crate::error::{UpgradeError, UpgradeReason, UpgradeResult, chain_one_line, logged_op};
 use crate::executor::{ExecutorInvocation, Outcome, UpgradeExecutor};
 use crate::selfreport::SelfReportClient;
@@ -99,7 +99,10 @@ pub struct UpgradeDriver {
     /// **为什么驱动需要它**：`gops` 不持中心信任，自己 HEAD 中心地址会报
     /// `error sending request`（私有 CA）。所以 gwlinkd 先取包到本地，再给 gops 一个**路径**
     /// （`gops prj upgrade --to <URL|PATH>` 两种都收）。
-    pub artifact_http: Option<reqwest::Client>,
+    ///
+    /// 存的是 [`ArtifactClient`] 把手而不是 client 快照：驱动活到进程结束，而凭据续期会重建
+    /// client（旧证书被中心作废）—— 快照会让取包一直用旧证书，且只有取包失败（2026-11-16 现场）。
+    pub artifact_http: Option<ArtifactClient>,
     /// 自更新已落盘、等主循环退出后由服务管理器拉起（主循环取一次就清）。
     restart_requested: Arc<AtomicBool>,
 }
@@ -189,8 +192,10 @@ impl UpgradeDriver {
     ///
     /// 装上后，`gops` 路径会先把 `artifact_url` 取到本地再交给执行器 ——
     /// 执行器不持中心信任，直接拿中心地址会因私有 CA 失败。
-    pub fn with_artifact_client(mut self, client: reqwest::Client) -> Self {
-        self.artifact_http = Some(client);
+    ///
+    /// 参数收 `impl Into<ArtifactClient>`：主循环传**把手**（续期后跟着换），测试可传裸 `Client`。
+    pub fn with_artifact_client(mut self, client: impl Into<ArtifactClient>) -> Self {
+        self.artifact_http = Some(client.into());
         self
     }
 
@@ -620,7 +625,9 @@ impl UpgradeDriver {
         //  （`gops prj upgrade --to <URL|PATH>` 两种都收；本地路径还能顺带按中心摘要校验。）
         let staged = match (artifact_url, self.artifact_http.as_ref()) {
             (Some(url), Some(client)) if is_http_url(url) => {
-                match stage_artifact(&self.state_dir, client, url, expected_sha256).await {
+                // 每次取件现读把手：凭据续期后主循环已换过 client（旧证书中心侧作废）。
+                let http = client.get();
+                match stage_artifact(&self.state_dir, &http, url, expected_sha256).await {
                     Ok(path) => Some(path),
                     Err(reason) => {
                         record.step = "fetch".to_string();
@@ -1896,6 +1903,55 @@ mod tests {
         assert!(
             args.contains(&format!("--to {}", staged.display())),
             "--to 应是本机路径：{args}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 取件客户端是**把手**：驱动在每次取件时现读。凭据续期重建 client 后（主循环 `set`），
+    /// 下一次取件必须用新 client —— 而不是进程启动时那份旧证书（2026-11-16：只有取包失败）。
+    #[tokio::test]
+    async fn the_driver_reads_the_artifact_client_at_call_time() {
+        let dir = temp_dir("artifact-client-refresh");
+        let payload = b"refreshed-package".to_vec();
+        let digest = wist_artifact::digest::sha256_hex_bytes(&payload);
+        let base = serve_bytes(payload.clone()).await;
+        let url = format!("{base}/wist-gateway-stack-v0.1.45-alpha.tar.gz");
+
+        // 代表「续期前那份、已被中心作废的证书」：这个 client 取不了件。
+        // （快照实现会一直用它 ⇒ 本用例必失败；把手实现会读到下面 set 进去的新 client。）
+        let stale = reqwest::Client::builder()
+            .https_only(true)
+            .build()
+            .expect("client");
+        let handle = ArtifactClient::new(stale);
+        let driver = UpgradeDriver::new(
+            GopsExecutor::new(arg_recording_script(&dir, 0).to_string_lossy().to_string()),
+            &dir,
+        )
+        .with_artifact_client(handle.clone());
+
+        // 主循环在凭据续期后做的事。
+        handle.set(reqwest::Client::new());
+
+        driver
+            .start_with_digest(
+                "w-refresh",
+                "0.1.44",
+                "v0.1.45-alpha",
+                Some("wist-gateway-stack"),
+                None,
+                Some(&url),
+                Some(&digest),
+            )
+            .await
+            .expect("换过 client 后应取得到");
+        let _ = wait_terminal(&dir).await;
+
+        let staged = dir.join("artifacts/wist-gateway-stack-v0.1.45-alpha.tar.gz");
+        assert_eq!(
+            std::fs::read(&staged).unwrap_or_else(|err| panic!("{}: {err}", staged.display())),
+            payload,
+            "换过 client 后应把制品落成可读文件"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
