@@ -3,6 +3,17 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.27.0-alpha] - 2026-12-16
+
+### 新增
+
+- 调查下发支持透传 `on_busy`（`reject` / `queue`）给网关。
+- 向中心上报的 Agent 运行态透传网关调查运行态（在飞调查、等待容量/排队数、配额快照）。
+
+### 变更
+
+- 升级 `wist-control` 到 0.26。
+
 ## [0.26.0-alpha] - 2026-12-06
 
 ### 新增（审批终端包下发）

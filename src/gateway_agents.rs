@@ -127,6 +127,9 @@ pub struct InvestigateAgentPayload {
     /// 审计用来源（中心传 `center:<actor>`）；缺省由网关回落成 `center`。
     #[serde(default)]
     pub requested_by: Option<String>,
+    /// 在飞时怎么办（`reject` / `queue`）；原样转给网关，缺省交由网关按 `reject`。
+    #[serde(default)]
+    pub on_busy: Option<String>,
 }
 
 impl InvestigateAgentPayload {
@@ -141,6 +144,7 @@ impl InvestigateAgentPayload {
             "depth": self.depth,
             "max_seconds": self.max_seconds,
             "requested_by": &self.requested_by,
+            "on_busy": &self.on_busy,
         })
     }
 }
@@ -216,6 +220,34 @@ mod tests {
         assert!(report.agents.is_empty());
     }
 
+    /// 调查运行态（在飞 / 容量 / 配额）随 Agent 明细透传：gwlinkd 只做搬运，不解释内容。
+    #[test]
+    fn parses_the_investigation_runtime() {
+        let report: ReportAgentStatus = serde_json::from_str(
+            r#"{"gateway_id":"gw-1","agents":[{"version":"0.4.0","health":"healthy","instance_id":"inst-1","agent_id":"agent-1","status":"online","last_seen_at":"2026-10-04T00:00:00Z","investigation_runtime":{"in_flight":{"command_id":"cmd-1","topic":"disk","requested_at":"2026-10-04T00:00:00Z","claimed_at":"2026-10-04T00:00:01Z","acked_at":null,"outcome":null,"detail":null},"queue_depth":3,"queued":2,"quota":{"limit":12,"remaining":5,"reset_at":"2026-10-04T01:00:00Z"}}}]}"#,
+        )
+        .expect("parse investigation runtime");
+        let runtime = report.agents[0]
+            .investigation_runtime
+            .as_ref()
+            .expect("runtime");
+        assert_eq!(runtime.queue_depth, 3);
+        assert_eq!(runtime.queued, 2);
+        assert_eq!(
+            runtime
+                .in_flight
+                .as_ref()
+                .map(|task| task.command_id.as_str()),
+            Some("cmd-1")
+        );
+        assert_eq!(runtime.quota.limit, 12);
+        assert_eq!(runtime.quota.remaining, Some(5));
+        // 重新序列化后字段不能丢（gwlinkd 转报中心靠同一份契约）。
+        let encoded = serde_json::to_value(runtime).expect("serialize");
+        assert_eq!(encoded["in_flight"]["command_id"], "cmd-1");
+        assert_eq!(encoded["quota"]["remaining"], 5);
+    }
+
     /// 数据清单（采集授权 + 调查数据）随 Agent 明细透传：gwlinkd 只做搬运，不解释内容。
     #[test]
     fn parses_the_agent_data_manifest() {
@@ -258,7 +290,7 @@ mod tests {
     #[test]
     fn investigate_payload_requires_ids_and_drops_agent_id_when_forwarded() {
         let payload: InvestigateAgentPayload = serde_json::from_str(
-            r#"{"command_id":"cmd-1","agent_id":"agent-1","topic":"disk","top":10}"#,
+            r#"{"command_id":"cmd-1","agent_id":"agent-1","topic":"disk","top":10,"on_busy":"queue"}"#,
         )
         .expect("payload");
         let body = payload.forward_body();
@@ -269,7 +301,8 @@ mod tests {
         assert_eq!(body["command_id"], "cmd-1");
         assert_eq!(body["topic"], "disk");
         assert_eq!(body["top"], 10);
-        // 中心不开放扫描路径：转给网关的 body 里它就是 null（网关拒绝非空值）。
+        assert_eq!(body["on_busy"], "queue");
+        // 中心不开放扫描路径：转给网关的 body 里它就是 null（网关拒绍非空值）。
         assert!(body["path"].is_null());
         assert!(body["requested_by"].is_null());
 

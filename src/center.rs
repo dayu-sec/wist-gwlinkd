@@ -1143,6 +1143,7 @@ mod tests {
             ip_addresses: Some(vec!["en0 192.168.1.5/24".into()]),
             data_manifest: None,
             investigations: Vec::new(),
+            investigation_runtime: None,
         };
         let payload = ReportAgentStatus {
             gateway_id: "gw-1".into(),
