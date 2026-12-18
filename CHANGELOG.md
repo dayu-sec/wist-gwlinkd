@@ -3,6 +3,18 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.28.0-alpha] - 2026-12-18
+
+### 新增
+
+- 转发中心下发的三条迁出通道命令：`self-check-agent` / `watch-flow-agent` /
+  `fact-extract-agent` → 网关环回端点（`/self-check` / `/watch-flows` / `/facts/extract`）；
+  通道映射与参数校验以 `wist-contracts` 为单一真源。
+
+### 变更
+
+- 升级依赖 `wist-contracts` 到 0.20。
+
 ## [0.27.0-alpha] - 2026-12-16
 
 ### 新增

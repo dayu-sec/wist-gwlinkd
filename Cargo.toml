@@ -3,7 +3,7 @@
 
 [package]
 name = "wist-gwlinkd"
-version = "0.27.0" #@gxl:set(version)
+version = "0.28.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 description = "Host-side resident keeping a wist gateway stack linked to WistCenter (register / heartbeat / upgrade)"
@@ -37,6 +37,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "que
 wist-control = "0.26"
 # 本地联调切 path：
 #wist-control = { version = "0.24", path = "../wist-control" }
+# 迁出通道权威词表（command / center / wire kind 与参数校验）。
+wist-contracts = "0.20"
+# 本地联调切 path：
+#wist-contracts = { version = "0.19", path = "../wist-contracts" }
 # gateway↔center 注册/凭据契约（客户端证书 mTLS）。
 
 # 底座 crate：取制品（中心派生的制品地址，带信任锚 / 客户端证书）+ 摘要口径。

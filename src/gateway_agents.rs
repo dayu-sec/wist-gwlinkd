@@ -102,8 +102,70 @@ impl GatewayAgentsClient {
             .source_raw_err(CenterReason::Http, "读取 gateway investigation 响应体失败")?;
         Ok((status, body))
     }
+
+    /// 发起一次中心下发的 Agent 通道命令（自检/限时观测/事实抽取）：
+    /// `POST /api/v1/gateway/agents/{agent_id}/{segment}`（环回，mTLS）。
+    ///
+    /// 返回网关的原始状态码与响应体（含 4xx）；只有传输层失败才是 `Err`。
+    pub async fn launch_agent_channel(
+        &self,
+        agent_id: &str,
+        segment: &str,
+        body: &serde_json::Value,
+    ) -> CenterResult<(u16, String)> {
+        let url = format!(
+            "{}/api/v1/gateway/agents/{}/{}",
+            self.endpoint,
+            agent_id.trim(),
+            segment
+        );
+        let response = self
+            .http
+            .post(url)
+            .json(body)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .source_raw_err(CenterReason::Http, "gateway agent channel 请求失败")?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .source_raw_err(CenterReason::Http, "读取 gateway agent channel 响应体失败")?;
+        Ok((status, body))
+    }
 }
 
+/// 中心 `gateway.agent-<channel>` 的通用 payload（自检/观测/事实）。
+///
+/// 各通道的专属字段留在 `extra` 里原样搬运；`agent_id` 进 URL，不进 body。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AgentChannelPayload {
+    pub command_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub requested_by: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AgentChannelPayload {
+    /// 转给网关的 body：去掉 `agent_id`，补上 `command_id` / `requested_by`。
+    pub fn forward_body(&self) -> serde_json::Value {
+        let mut map = self.extra.clone();
+        map.insert(
+            "command_id".to_string(),
+            serde_json::Value::String(self.command_id.clone()),
+        );
+        if let Some(requested_by) = self.requested_by.as_deref() {
+            map.insert(
+                "requested_by".to_string(),
+                serde_json::Value::String(requested_by.to_string()),
+            );
+        }
+        serde_json::Value::Object(map)
+    }
+}
 /// 中心 `gateway.agent-investigate` 的 payload。
 ///
 /// 与网关 gateway-plane 请求体同形，多一个 `agent_id`（它进 URL，不进 body）。
@@ -388,6 +450,21 @@ mod tests {
         assert_eq!(tasks[0].command_id, "cmd-1");
         assert_eq!(tasks[0].topic, "disk");
         assert!(tasks[0].outcome.is_none(), "未回执时 outcome 必须是 None");
+    }
+
+    /// 通用通道 payload：专属字段原样搬运，`agent_id` 只进 URL。
+    #[test]
+    fn agent_channel_payload_forwards_extra_fields_without_agent_id() {
+        let payload: AgentChannelPayload = serde_json::from_str(
+            r#"{"command_id":"cmd-1","agent_id":"agent-1","requested_by":"center:admin","duration_seconds":30,"ports":[22]}"#,
+        )
+        .expect("payload");
+        let body = payload.forward_body();
+        assert!(body.get("agent_id").is_none(), "agent_id 进 URL");
+        assert_eq!(body["command_id"], "cmd-1");
+        assert_eq!(body["requested_by"], "center:admin");
+        assert_eq!(body["duration_seconds"], 30);
+        assert_eq!(body["ports"], serde_json::json!([22]));
     }
 
     #[test]

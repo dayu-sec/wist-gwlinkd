@@ -186,12 +186,26 @@ pub async fn run(
         let result = if command.is_control() {
             // `report-agents` / `investigate-agent` 需要网关环回面（一个只读、一个写命令），
             // 所以在轮询循环里分派；`execute_control` 仍只管不碰网关网络的那些。
-            match command.kind.as_str() {
-                "report-agents" => run_report_agents(&config, client, task.as_deref()).await,
-                "investigate-agent" => {
-                    run_investigate_agent(&config, &command, task.as_deref()).await
+            // 迁出通道的 wire kind → 网关端点段以 `wist_contracts::agent_channel` 为唯一真源。
+            if let Some(spec) =
+                wist_contracts::agent_channel::agent_channel_by_wire_kind(&command.kind)
+            {
+                run_agent_channel(
+                    &config,
+                    &command,
+                    task.as_deref(),
+                    spec.wire_kind,
+                    spec.segment,
+                )
+                .await
+            } else {
+                match command.kind.as_str() {
+                    "report-agents" => run_report_agents(&config, client, task.as_deref()).await,
+                    "investigate-agent" => {
+                        run_investigate_agent(&config, &command, task.as_deref()).await
+                    }
+                    _ => execute_control(&config, &command, task.as_deref()).await,
                 }
-                _ => execute_control(&config, &command, task.as_deref()).await,
             }
         } else {
             execute(
@@ -760,6 +774,125 @@ async fn run_investigate_agent(
         Err(err) => {
             let error = format!("下发调查到网关失败：{err}");
             record_event(task, "investigation.failed", &error);
+            UpstreamResult {
+                status_code: 502,
+                body: String::new(),
+                error: Some(error),
+            }
+        }
+    }
+}
+
+/// 中心下发的 Agent 通道命令（`self-check-agent` / `watch-flow-agent` / `fact-extract-agent`）：校验 id 后环回转发到网关对应 gateway-plane 端点。
+///
+/// 本命令**只搬运**：不解释通道参数、不铸号（`command_id` 由中心铸，一路贯通）；
+/// 网关的 4xx **原文回传**；未配置环回面时**明确失败**。
+async fn run_agent_channel(
+    config: &Config,
+    command: &WparseCommand,
+    task: Option<&TaskLog>,
+    wire_kind: &str,
+    segment: &str,
+) -> UpstreamResult {
+    let Some(body) = command.body.as_ref() else {
+        let error = format!("{wire_kind} 缺少 body");
+        record_event(task, "reject", &error);
+        return UpstreamResult {
+            status_code: 400,
+            body: String::new(),
+            error: Some(error),
+        };
+    };
+    let payload: crate::gateway_agents::AgentChannelPayload =
+        match serde_json::from_value(body.clone()) {
+            Ok(payload) => payload,
+            Err(err) => {
+                let error =
+                    format!("{wire_kind} body 解析失败（缺 command_id / agent_id？）：{err}");
+                record_event(task, "reject", &error);
+                return UpstreamResult {
+                    status_code: 400,
+                    body: String::new(),
+                    error: Some(error),
+                };
+            }
+        };
+    if payload.command_id.trim().is_empty() || payload.agent_id.trim().is_empty() {
+        let error = format!("{wire_kind} 的 command_id / agent_id 不得为空");
+        record_event(task, "reject", &error);
+        return UpstreamResult {
+            status_code: 400,
+            body: String::new(),
+            error: Some(error),
+        };
+    }
+    if !crate::gateway_agents::is_path_safe_agent_id(&payload.agent_id) {
+        let error = format!(
+            "{wire_kind} 的 agent_id 不是安全的路径段：{}",
+            value_preview(payload.agent_id.trim())
+        );
+        record_event(task, "reject", &error);
+        return UpstreamResult {
+            status_code: 400,
+            body: String::new(),
+            error: Some(error),
+        };
+    }
+    let Some(base) = config.gateway_self_endpoint.as_deref() else {
+        let error = format!("未配置 [gateway_self] endpoint，无法把 {wire_kind} 下发给网关");
+        record_event(task, "reject", &error);
+        return UpstreamResult {
+            status_code: 500,
+            body: String::new(),
+            error: Some(error),
+        };
+    };
+    let client = match GatewayAgentsClient::with_trust(base, config.gateway_self_ca.as_deref()) {
+        Ok(client) => client,
+        Err(err) => {
+            let error = format!("环回客户端初始化失败：{err}");
+            record_event(task, "reject", &error);
+            return UpstreamResult {
+                status_code: 500,
+                body: String::new(),
+                error: Some(error),
+            };
+        }
+    };
+    match client
+        .launch_agent_channel(&payload.agent_id, segment, &payload.forward_body())
+        .await
+    {
+        Ok((status_code, body)) => {
+            let error = if (200..300).contains(&status_code) {
+                record_event(
+                    task,
+                    "agent_channel.dispatched",
+                    &format!(
+                        "agent_id={} command_id={} kind={} status={}",
+                        payload.agent_id, payload.command_id, wire_kind, status_code
+                    ),
+                );
+                None
+            } else {
+                let detail = gateway_error_detail(&body).unwrap_or_else(|| body.trim().to_string());
+                let message = if detail.is_empty() {
+                    format!("网关拒绝 {wire_kind}（{status_code}）")
+                } else {
+                    format!("网关拒绝 {wire_kind}（{status_code}）：{detail}")
+                };
+                record_event(task, "agent_channel.rejected", &message);
+                Some(message)
+            };
+            UpstreamResult {
+                status_code,
+                body,
+                error,
+            }
+        }
+        Err(err) => {
+            let error = format!("下发 {wire_kind} 到网关失败：{err}");
+            record_event(task, "agent_channel.failed", &error);
             UpstreamResult {
                 status_code: 502,
                 body: String::new(),
@@ -3617,6 +3750,73 @@ mod tests {
             crate::state::load_business_identity(config.identity_dir()).expect("identity");
         assert_eq!(identity.wp_ins_id, Some(107));
         assert!(identity.wparse_applied, "重写后应重新标成已生效");
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// 通用 Agent 通道：`watch-flow-agent` 环回转发到对应 gateway-plane 端点，只搬运不铸号。
+    #[tokio::test]
+    async fn agent_channel_forwards_to_the_gateway_plane_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let body = r#"{"agent_id":"agent-1","command_id":"cmd-center-1"}"#;
+                let response = format!(
+                    "HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        let state = temp_state("agent-channel-ok");
+        let config_path = state.join("gwlinkd-channel.toml");
+        let gateway_url = format!("http://{addr}");
+        std::fs::write(
+            &config_path,
+            format!(
+                "gateway_id = \"gw-1\"\nstate_dir = \"{}\"\ngateway_self_endpoint = \"{gateway_url}\"\n",
+                state.display()
+            ),
+        )
+        .expect("write config");
+        let config = Config::load(&config_path).expect("config");
+        let command = WparseCommand {
+            command_id: "cmd-center-1".to_string(),
+            kind: "watch-flow-agent".to_string(),
+            method: String::new(),
+            path: String::new(),
+            body: Some(json!({
+                "command_id": "cmd-center-1",
+                "agent_id": "agent-1",
+                "duration_seconds": 30,
+                "ports": [22],
+            })),
+            lease_expires_at: "2026-10-20T12:00:00Z".to_string(),
+        };
+        let result =
+            run_agent_channel(&config, &command, None, "watch-flow-agent", "watch-flows").await;
+        assert_eq!(result.status_code, 202, "{:?}", result.error);
+        assert!(result.error.is_none(), "2xx 不应带错误");
+        let request = rx.await.expect("gateway request");
+        assert!(
+            request.starts_with("POST /api/v1/gateway/agents/agent-1/watch-flows "),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"command_id\":\"cmd-center-1\""),
+            "{request}"
+        );
+        assert!(request.contains("\"duration_seconds\":30"), "{request}");
+        assert!(!request.contains("\"agent_id\""), "agent_id 进 URL");
         let _ = std::fs::remove_dir_all(state);
     }
 }
