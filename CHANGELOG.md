@@ -3,6 +3,15 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.29.0-alpha] - 2026-12-19
+
+### 变更
+
+- 跟随采集正交化发布链升级依赖：`wist-control` 0.26 → **0.27**、
+  `wist-contracts` 0.20 → **0.21**。
+- 转发 Agent 状态清单时保留新增的 `collection_targets`（逐目标采集结果）字段，
+  不再在反序列化/重序列化时丢失。
+
 ## [0.28.0-alpha] - 2026-12-18
 
 ### 新增
