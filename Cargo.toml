@@ -38,7 +38,7 @@ wist-control = "0.27"
 # 本地联调切 path：
 #wist-control = { version = "0.24", path = "../wist-control" }
 # 迁出通道权威词表（command / center / wire kind 与参数校验）。
-wist-contracts = "0.21"
+wist-contracts = "0.22"
 # 本地联调切 path：
 #wist-contracts = { version = "0.19", path = "../wist-contracts" }
 # gateway↔center 注册/凭据契约（客户端证书 mTLS）。

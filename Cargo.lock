@@ -2442,9 +2442,9 @@ dependencies = [
 
 [[package]]
 name = "wist-contracts"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e6ac9eb8d22640db753d0513d318d2cde21955dc8b2b5d90dc46c17a38399fd"
+checksum = "7db3b78e73dcc5e34a5fe24ace7aaf377a11da665d196ee91ffefdcf25caf539"
 dependencies = [
  "jumo-derive",
  "serde",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "wist-gwlinkd"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "chrono",
  "flate2",
