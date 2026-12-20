@@ -20,7 +20,7 @@ pub struct ClientKeypair {
 /// 生成一套新的客户端密钥对与 CSR。`common_name` 仅作人类可读标签
 /// （权威身份是中心按 `gateway_id` 填的 URI SAN；主体以中心为准）。
 pub fn generate_client_keypair(common_name: &str) -> CenterResult<ClientKeypair> {
-    let key = KeyPair::generate()
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
         .map_err(|err| CenterReason::Local.err(format!("生成客户端密钥失败: {err}")))?;
     let mut params = CertificateParams::default();
     params
@@ -44,6 +44,8 @@ mod tests {
     #[test]
     fn generates_a_csr_whose_public_key_parses() {
         let pair = generate_client_keypair("gw-1").expect("keypair");
+        let parsed = KeyPair::from_pem(&pair.private_key_pem).expect("parse key");
+        assert_eq!(parsed.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
         assert!(pair.private_key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(pair.csr_pem.contains("BEGIN CERTIFICATE REQUEST"));
 

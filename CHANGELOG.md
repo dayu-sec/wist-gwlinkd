@@ -3,6 +3,14 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.30.0-alpha] - 2026-12-20
+
+### 变更
+
+- 跟随采集正交化发布链升级依赖：`wist-control` 0.27 → **0.28**、`wist-contracts` 0.22 → **0.23**；
+  数据清单转发对齐新模型（不再带旧 `collection_status` / `collection_detail` 与 `proposal_id`）。
+- 新生成的客户端身份密钥统一为 ECDSA P-384。
+
 ## [0.29.0-alpha] - 2026-12-19
 
 ### 变更

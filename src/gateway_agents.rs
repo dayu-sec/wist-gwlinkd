@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn parses_the_agent_data_manifest() {
         let report: ReportAgentStatus = serde_json::from_str(
-            r#"{"gateway_id":"gw-1","agents":[{"version":"0.4.0","health":"healthy","instance_id":"inst-1","agent_id":"agent-1","status":"online","last_seen_at":"2026-10-04T00:00:00Z","data_manifest":{"collected_at":"2026-10-04T00:00:00Z","collection":[{"family":"HostMetrics","work_id":"w-1","status":"active","plan_version":1,"acknowledged_version":null,"collection_status":"ok","collection_detail":null,"inputs":[{"kind":"MetricInterval","target":"15s"}]}],"investigations":[]}}]}"#,
+            r#"{"gateway_id":"gw-1","agents":[{"version":"0.4.0","health":"healthy","instance_id":"inst-1","agent_id":"agent-1","status":"online","last_seen_at":"2026-10-04T00:00:00Z","data_manifest":{"collected_at":"2026-10-04T00:00:00Z","collection":[{"family":"HostMetrics","work_id":"w-1","status":"active","plan_version":1,"acknowledged_version":null,"collection_prerequisites":"ready","collection_result":"success","inputs":[{"kind":"MetricInterval","target":"15s"}]}],"investigations":[]}}]}"#,
         )
         .expect("parse manifest");
         let manifest = report.agents[0].data_manifest.as_ref().expect("manifest");
