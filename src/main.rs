@@ -412,6 +412,13 @@ async fn run(
             "event=WparseApplyCommandBlank（留空不再表示「不生效」：bind-tenant 一定让数据面生效；这条配置只决定「怎么做」，请写具体命令或删掉这一行）"
         );
     }
+    // 启动自检：以部署用户的 Docker 运行环境为准（不同实现的 CLI / context / compose 插件路径不同）；
+    // 不可用时尝试把 compose 插件补到系统级目录，解析结果也复用到升级执行器。
+    let docker_env = {
+        let runtime = wist_gwlinkd::docker_runtime::resolve(config);
+        runtime.log_startup();
+        runtime.child_env().to_vec()
+    };
     // 启动补偿：上次若只落了业务身份、没来得及写 `.env` / 重启 wparse，这里补一次。
     wist_gwlinkd::wparse_relay::reconcile_business_identity(config).await;
     let trust_bundle = config.trust_bundle.clone();
@@ -507,7 +514,8 @@ async fn run(
         .with_health_check(
             config.upgrade_health_cmd.clone(),
             config.upgrade_health_timeout_seconds,
-        ),
+        )
+        .with_env(docker_env),
         config.state_dir.clone(),
     )
     .with_verify_timeout(Duration::from_secs(

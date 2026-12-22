@@ -3,6 +3,33 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.30.1-alpha] - 2026-12-22
+
+### 新增
+
+- **按部署用户的 Docker 运行环境解析并执行 gops / docker**：root 系统服务不再只用
+  `HOME=/var/root` 的默认环境；从栈 / 工程目录属主推导部署用户，注入 `PATH` / `HOME` /
+  `USER` / `DOCKER_CONFIG`（Linux 含 `XDG_RUNTIME_DIR`、rootless `DOCKER_HOST`），
+  兼容 OrbStack / Docker Desktop / Colima / Rancher Desktop / Homebrew docker CLI /
+  Linux docker CE / rootless docker / Podman shim 等实现。
+- 用能力探测（`docker compose version` / `docker context show`）选择可用的 docker CLI，
+  而非按实现名或固定安装路径判断；探测带 5s 超时，选中靠后的候选时会把其目录提到 PATH 最前。
+- 启动时、`bind-tenant` 生效、启动补偿、`restart-gateway`、`diagnose` 及升级执行器
+  `gops` 子进程都注入同一套环境。
+
+### 修复
+
+- 运行身份看不到 `docker compose` 插件（`unknown shorthand flag: 'f' in -f`）时，
+  从 CLI 自身目录 / 用户 `DOCKER_CONFIG` / 常见安装位置推导可用的插件，链到系统级
+  `/usr/local/lib/docker/cli-plugins/docker-compose` 并实际验证；坏的候选自动撤销重试。
+  仍失败时错误与日志带修复脚本路径（`dev/check-gwlinkd-compose.sh --fix`）。
+- 启动日志记录 `DockerRuntimeResolved` / `DockerRuntimeUnavailable` 与自愈说明，
+  便于现场直接确认解析到的 docker、context 与 compose 版本。
+
+### 说明
+
+- **不降权**：gwlinkd 仍以 root 运行，只给子进程叠加环境变量，不修改 uid/gid。
+
 ## [0.30.0-alpha] - 2026-12-20
 
 ### 变更

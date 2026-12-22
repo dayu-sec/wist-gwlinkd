@@ -88,6 +88,8 @@ pub struct GopsExecutor {
     health_cmd: Option<String>,
     /// 健康检查超时秒数（`--health-timeout`）。
     health_timeout_seconds: Option<u64>,
+    /// 部署用户的 Docker 运行环境覆盖（`PATH` / `DOCKER_CONFIG` 等）：gops 派生 docker 时要用。
+    env: Vec<(String, String)>,
 }
 
 impl GopsExecutor {
@@ -100,6 +102,7 @@ impl GopsExecutor {
             project_name: None,
             health_cmd: None,
             health_timeout_seconds: None,
+            env: Vec::new(),
         }
     }
 
@@ -190,6 +193,12 @@ impl GopsExecutor {
         self.health_timeout_seconds = timeout_seconds;
         self
     }
+
+    /// 设子进程环境覆盖（部署用户的 Docker 运行环境，见 [`crate::docker_runtime`]）。
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
+        self
+    }
 }
 
 impl UpgradeExecutor for GopsExecutor {
@@ -254,6 +263,9 @@ impl UpgradeExecutor for GopsExecutor {
             .stdout(Stdio::piped())
             // 常驻一旦退出（含被 SIGKILL），不把执行器留成孤儿继续动现场。
             .kill_on_drop(true);
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
         // Linux：父进程死亡即给执行器发 SIGTERM（比 kill_on_drop 的 SIGKILL 温和，给 gops 机会善后）。
         // macOS 无 PDEATHSIG：靠 kill_on_drop（正常退出时）+ systemd cgroup（Linux 宿主）兼容。
         #[cfg(target_os = "linux")]
@@ -416,5 +428,41 @@ mod tests {
             (o.ok, o.status.as_str(), o.detail.as_str()),
             (false, "failed", "executor exited 3")
         );
+    }
+
+    /// 环境覆盖必须真的进到执行器子进程里（部署用户的 Docker 配置 / PATH 靠它传到 gops → docker）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_applies_the_env_overlay() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wist-gwlinkd-exec-env-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("fake-gops");
+        std::fs::write(&script, "#!/bin/sh\necho DOCKER_CONFIG=$DOCKER_CONFIG\n")
+            .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let exec = GopsExecutor::new(script.to_string_lossy().to_string())
+            .with_project(Some(dir.clone()), None)
+            .with_env(vec![(
+                "DOCKER_CONFIG".to_string(),
+                "/tmp/deploy/.docker".to_string(),
+            )]);
+        let invocation = ExecutorInvocation {
+            to_version: "v1",
+            system_name: None,
+        };
+        let output = exec.command(&invocation).output().await.expect("run");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("DOCKER_CONFIG=/tmp/deploy/.docker"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

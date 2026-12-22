@@ -1245,10 +1245,13 @@ async fn apply_business_identity(
         "bind.apply",
         &format!("{}（cwd={}）", action.command, action.dir.display()),
     );
+    let docker_runtime = crate::docker_runtime::resolve(config);
+    docker_runtime.log_notes();
     match run_shell(
         &action.command,
         &action.dir,
         crate::wparse_env::apply_timeout(config),
+        docker_runtime.child_env(),
     )
     .await
     {
@@ -1262,11 +1265,15 @@ async fn apply_business_identity(
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let error = format!(
+            let mut error = format!(
                 "生效命令失败（exit={:?}）：{}",
                 output.status.code(),
                 stderr_tail(&stderr, 10)
             );
+            if let Some(hint) = docker_compose_plugin_hint(&stderr, &action.dir) {
+                error.push('\n');
+                error.push_str(&hint);
+            }
             record_event(task, "bind.apply_failed", &error);
             ApplyOutcome::Failed { status: 500, error }
         }
@@ -1486,10 +1493,13 @@ pub async fn reconcile_business_identity(config: &Config) {
             action.dir.display()
         );
     }
+    let docker_runtime = crate::docker_runtime::resolve(config);
+    docker_runtime.log_notes();
     match run_shell(
         &action.command,
         &action.dir,
         crate::wparse_env::apply_timeout(config),
+        docker_runtime.child_env(),
     )
     .await
     {
@@ -1506,11 +1516,16 @@ pub async fn reconcile_business_identity(config: &Config) {
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            log::warn!(
+            let mut detail = format!(
                 "event=TenantBindingReconcileFailed exit={:?} stderr={}",
                 output.status.code(),
                 stderr_tail(&stderr, 10)
             );
+            if let Some(hint) = docker_compose_plugin_hint(&stderr, &action.dir) {
+                detail.push('\n');
+                detail.push_str(&hint);
+            }
+            log::warn!("{detail}");
         }
         Err(error) => log::warn!("event=TenantBindingReconcileFailed error={error}"),
     }
@@ -1552,12 +1567,17 @@ async fn run_diagnose(
             .clamp(1, 300),
     );
 
+    let docker_runtime = crate::docker_runtime::resolve(config);
+    docker_runtime.log_notes();
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(["run", "diagnose", "--json", "--no-color"])
         .current_dir(&dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in docker_runtime.child_env() {
+        cmd.env(key, value);
+    }
     record_event(
         task,
         "diagnose.start",
@@ -1639,7 +1659,11 @@ async fn run_diagnose(
                 .rev()
                 .collect::<Vec<_>>()
                 .join("\n");
-            let error = format!("gops run diagnose 失败（exit={other:?}）：{tail}");
+            let mut error = format!("gops run diagnose 失败（exit={other:?}）：{tail}");
+            if let Some(hint) = docker_compose_plugin_hint(&stderr, &dir) {
+                error.push('\n');
+                error.push_str(&hint);
+            }
             record_event(task, "diagnose.failed", &error);
             UpstreamResult {
                 status_code: 500,
@@ -1671,6 +1695,8 @@ async fn run_gateway_restart(config: &Config, task: Option<&TaskLog>) -> Upstrea
         .clone()
         .unwrap_or_else(|| "gops".to_string());
     let timeout = Duration::from_secs(config.restart_timeout_seconds.unwrap_or(120).clamp(1, 300));
+    let docker_runtime = crate::docker_runtime::resolve(config);
+    docker_runtime.log_notes();
 
     let mut steps: Vec<serde_json::Value> = Vec::new();
     for step in ["stop", "start"] {
@@ -1679,7 +1705,15 @@ async fn run_gateway_restart(config: &Config, task: Option<&TaskLog>) -> Upstrea
             "restart.step",
             &format!("{program} run {step}（cwd={}）", dir.display()),
         );
-        match run_short(&program, &["run", step], &dir, timeout).await {
+        match run_short(
+            &program,
+            &["run", step],
+            &dir,
+            timeout,
+            docker_runtime.child_env(),
+        )
+        .await
+        {
             Ok(output) if output.status.success() => {
                 if let Some(task) = task {
                     task.output(&format!("< {program} run {step} ok\n"));
@@ -1693,6 +1727,10 @@ async fn run_gateway_restart(config: &Config, task: Option<&TaskLog>) -> Upstrea
                     "{program} run {step} 失败（exit={code:?}）：{}",
                     stderr_tail(&stderr, 10)
                 );
+                if let Some(hint) = docker_compose_plugin_hint(&stderr, &dir) {
+                    error.push('\n');
+                    error.push_str(&hint);
+                }
                 if step == "start" {
                     error.push_str("；网关可能仍处于停止状态，需人工确认");
                 }
@@ -1839,6 +1877,7 @@ async fn run_short(
     args: &[&str],
     dir: &Path,
     timeout: Duration,
+    env: &[(String, String)],
 ) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -1846,6 +1885,9 @@ async fn run_short(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(err)) => Err(format!("无法执行 {program}：{err}")),
@@ -1862,6 +1904,7 @@ async fn run_shell(
     command: &str,
     dir: &Path,
     timeout: Duration,
+    env: &[(String, String)],
 ) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
@@ -1870,6 +1913,9 @@ async fn run_shell(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     #[cfg(unix)]
     {
         // 自成进程组（pgid = 子进程 pid），超时时按组杀。
@@ -1903,6 +1949,24 @@ fn stderr_tail(text: &str, lines: usize) -> String {
     let mut tail: Vec<&str> = text.lines().rev().take(lines).collect();
     tail.reverse();
     tail.join("\n")
+}
+
+/// 「运行身份看不到 docker compose 插件」的典型报错 → 可操作的修复提示。
+///
+/// Docker 认不出 `compose` 子命令时会把后面的 `-f` 当自己的全局选项，报
+/// `unknown shorthand flag: 'f' in -f`（不带 `-f` 时是 `unknown command: docker compose`），
+/// 看着像参数写错，实际是 CLI 插件没被发现：macOS 上插件常只在部署用户的
+/// `~/.docker/cli-plugins`，而 gwlinkd 以 root 运行（HOME=/var/root）看不到它。
+fn docker_compose_plugin_hint(stderr: &str, system_root: &std::path::Path) -> Option<String> {
+    let missing = stderr.contains("unknown shorthand flag: 'f' in -f")
+        || stderr.contains("unknown command: docker compose")
+        || stderr.contains("is not a docker command");
+    missing.then(|| {
+        format!(
+            "提示：运行身份看不到 docker compose 插件（macOS 上常只在部署用户的 ~/.docker/cli-plugins，gwlinkd 以 root 运行）。修：sudo {}/dev/check-gwlinkd-compose.sh --fix",
+            system_root.display()
+        )
+    })
 }
 
 fn record_event(task: Option<&TaskLog>, phase: &str, detail: &str) {
@@ -3661,6 +3725,99 @@ mod tests {
         }
         let env = std::fs::read_to_string(work.join(".env")).unwrap_or_default();
         assert!(!env.contains("WP_INS_ID"), "非法值不得写入 .env：{env}");
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// 生效命令因为「运行身份看不到 docker compose 插件」失败时，错误里要带可操作的修复提示
+    /// （`unknown shorthand flag: 'f' in -f` 本身极像参数拼错，现场会一直往错方向修）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_tenant_failure_explains_a_missing_docker_compose_plugin() {
+        let state = temp_state("bind-compose-plugin");
+        let work = state.join("data-plane-run/dev");
+        let stderr_file = state.join("stderr.txt");
+        std::fs::write(&stderr_file, "unknown shorthand flag: 'f' in -f\n").unwrap();
+        let config = bind_config(
+            &state,
+            &work,
+            &format!("cat {} >&2; exit 255", stderr_file.display()),
+        );
+
+        let result = run_bind_tenant(&config, &bind_command("tenant-acme", 1), None).await;
+        assert_eq!(result.status_code, 500);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.contains("unknown shorthand flag: 'f' in -f"),
+            "{error}"
+        );
+        assert!(
+            error.contains("check-gwlinkd-compose.sh --fix"),
+            "必须给出可操作的修复提示：{error}"
+        );
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn compose_plugin_hint_only_matches_plugin_discovery_errors() {
+        let root = Path::new("/opt/wist-gateway-stack");
+        let hint = docker_compose_plugin_hint("unknown shorthand flag: 'f' in -f", root)
+            .expect("应识别插件缺失");
+        assert!(
+            hint.contains("/opt/wist-gateway-stack/dev/check-gwlinkd-compose.sh --fix"),
+            "{hint}"
+        );
+        // 其它两种 Docker 报法（无 -f 的 `docker compose` / 插件被当成未知子命令）。
+        assert!(
+            docker_compose_plugin_hint("unknown command: docker compose", root).is_some(),
+            "未带 -f 的同源报错也要认"
+        );
+        assert!(
+            docker_compose_plugin_hint("docker: 'compose' is not a docker command", root).is_some(),
+            "插件未被当子命令的报错也要认"
+        );
+        assert!(docker_compose_plugin_hint("compose 不可用", root).is_none());
+    }
+
+    /// 生效命令（`sh -c`）子进程要拿到 Docker 运行环境覆盖（部署用户的 PATH/DOCKER_CONFIG 等）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_applies_the_docker_env_overlay() {
+        let state = temp_state("apply-env");
+        let output = run_shell(
+            "printf '%s' \"$DOCKER_CONFIG\"",
+            &state,
+            Duration::from_secs(5),
+            &[(
+                "DOCKER_CONFIG".to_string(),
+                "/tmp/deploy/.docker".to_string(),
+            )],
+        )
+        .await
+        .expect("run shell");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "/tmp/deploy/.docker"
+        );
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// 重启 / 体检走的短命令（`gops run stop|start`、`gops run diagnose`）同样要拿到环境覆盖。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_short_applies_the_docker_env_overlay() {
+        let state = temp_state("short-env");
+        let output = run_short(
+            "sh",
+            &["-c", "printf '%s' \"$HOME\""],
+            &state,
+            Duration::from_secs(5),
+            &[("HOME".to_string(), "/tmp/deploy".to_string())],
+        )
+        .await
+        .expect("run short");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "/tmp/deploy");
         let _ = std::fs::remove_dir_all(state);
     }
 
