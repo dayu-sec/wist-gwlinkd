@@ -1067,6 +1067,7 @@ mod tests {
             upgrade_tool_require_arch: None,
             upgrade: Default::default(),
             wparse_relay: Default::default(),
+            gateway_proxy: Default::default(),
             log: Default::default(),
             pub_config_path: None,
         }

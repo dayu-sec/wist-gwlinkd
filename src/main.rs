@@ -452,6 +452,13 @@ async fn run(
             wist_gwlinkd::wparse_relay::run(relay_config, desired_identity_rx).await;
         });
     }
+    // 管理面 → 本机 gateway-api 的代理中继（中心控制台经这里访问网关）。
+    if config.gateway_proxy.enabled {
+        let proxy_config = config.clone();
+        tokio::spawn(async move {
+            wist_gwlinkd::gateway_proxy::run(proxy_config).await;
+        });
+    }
     let instance_id = state::load_or_create_instance_id(&config.state_dir, &config.gateway_id)
         .map_err(|err| GwlinkdReason::Identity.err(err))?;
 
@@ -2962,6 +2969,7 @@ mod tests {
             upgrade_tool_require_arch: None,
             upgrade: Default::default(),
             wparse_relay: Default::default(),
+            gateway_proxy: Default::default(),
             log: Default::default(),
             pub_config_path: None,
         }

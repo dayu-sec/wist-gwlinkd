@@ -15,6 +15,7 @@ use wist_control::{
 };
 
 use crate::error::{CenterError, CenterReason, CenterResult};
+use crate::gateway_proxy::{ProxyRequest, ProxyResponse};
 
 /// 单次请求超时（避免中心/网关半死把常驻循环卡住）。
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -239,6 +240,56 @@ impl CenterClient {
         let text = response.text().await.unwrap_or_default();
         Err(CenterReason::Http.err(format!(
             "command result 失败（{status}）：{}",
+            body_head(&text)
+        )))
+    }
+
+    /// 取一条中心下发的网关代理请求（长轮询）。`None` = 本次窗口没有。
+    pub async fn poll_proxy_request(
+        &self,
+        gateway_id: &str,
+        wait: Duration,
+    ) -> CenterResult<Option<ProxyRequest>> {
+        let url = format!("{}/api/v1/gateway/proxy-requests", self.endpoint);
+        let response = self
+            .http
+            .get(url)
+            .query(&[("gateway_id", gateway_id)])
+            .header("accept", "application/json")
+            .timeout(wait + Duration::from_secs(10))
+            .send()
+            .await
+            .source_raw_err(CenterReason::Http, "proxy-requests 请求失败")?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        decode(response, "proxy-requests").await.map(Some)
+    }
+
+    /// 回填一条网关代理请求的结果。
+    pub async fn report_proxy_result(
+        &self,
+        request_id: &str,
+        result: &ProxyResponse,
+    ) -> CenterResult<()> {
+        let url = format!(
+            "{}/api/v1/gateway/proxy-requests/{}/result",
+            self.endpoint, request_id
+        );
+        let response = self
+            .http
+            .post(url)
+            .json(result)
+            .send()
+            .await
+            .source_raw_err(CenterReason::Http, "proxy result 请求失败")?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Err(CenterReason::Http.err(format!(
+            "proxy result 失败（{status}）：{}",
             body_head(&text)
         )))
     }

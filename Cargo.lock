@@ -2477,6 +2477,7 @@ dependencies = [
 name = "wist-gwlinkd"
 version = "0.30.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "flate2",
  "libc",

@@ -19,6 +19,7 @@ pub mod doctor;
 pub mod error;
 pub mod executor;
 pub mod gateway_agents;
+pub mod gateway_proxy;
 pub mod host_mode;
 pub mod identity;
 pub mod knowledge_package;

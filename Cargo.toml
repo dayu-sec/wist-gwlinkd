@@ -32,6 +32,7 @@ ring = "0.17"
 tokio = { version = "1.48", features = ["full"] }
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "blocking"] }
+base64 = "0.22"
 # 注：不写 `webpki-roots` —— 0.13 里 TLS 根由 `rustls`（系统根）决定，它只是可选依赖的隐式 feature
 # （reqwest 源码不引用），0.13.5 已去掉；留着会把本仓钉死在 0.13.1。
 wist-control = "0.28"

@@ -167,6 +167,9 @@ pub struct Config {
     /// `[wparse_relay]` 段：规则发布命令中继（Center 命令队列 → 本机 wparse admin）。
     #[serde(default, rename = "wparse_relay")]
     pub wparse_relay: WparseRelaySection,
+    /// `[gateway_proxy]` 段：中心管理面 → 本机 gateway-api 的代理中继。
+    #[serde(default, rename = "gateway_proxy")]
+    pub gateway_proxy: GatewayProxySection,
     /// `[log]` 段：**本进程自己**的运行日志（级别 / 格式 / 落点）。缺省 `info` / `text` / stderr。
     /// 与网关侧的 `[logs]`（被采集 agent 日志的落盘保留）无关。
     #[serde(default)]
@@ -210,6 +213,25 @@ pub struct WparseRelaySection {
     /// 允许转发的 admin 路径（双端白名单；空 = 只允许两个内置路径）。
     #[serde(default)]
     pub allowed_paths: Vec<String>,
+}
+
+/// `[gateway_proxy]` 段：中心控制台经本常驻访问本机 gateway-api。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct GatewayProxySection {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 网关管理面地址（缺省 = `gateway_self_endpoint`）。
+    #[serde(default)]
+    pub upstream: Option<String>,
+    /// 网关管理面信任锚（缺省 = `gateway_self_ca`）。
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub poll_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
 }
 
 /// 一个本机组件的安装口径。

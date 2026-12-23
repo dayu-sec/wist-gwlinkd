@@ -3,6 +3,24 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+**网关控制台代理中继（中心管理面 → 本机 gateway-api）。**
+
+### 新增
+
+- `[gateway_proxy]` 配置段（`enabled` / `upstream` / `ca_file` / 超时 / 最大并发）；常驻任务经 mTLS
+  长轮询中心 `GET /api/v1/gateway/proxy-requests` 取代理请求，回环转发到 `gateway_self_endpoint` 后
+  回填 `POST /api/v1/gateway/proxy-requests/{request_id}/result`。
+- 转发路径 / 方法白名单（与中心同一口径）：只允许 `/api/v1/admin/**` 与 `install-code*` / `version`，
+  拒绝 `/api/v1/admin/maintenance-grants*`、`CONNECT`/`TRACE` 及非白名单方法、编码穿越
+  （`%2e%2e` / `%2f` / 控制字符）。
+- 依赖新增 `base64`。
+
+### 测试
+
+- 路径编码 / 方法白名单、维护码路径拒绝；`forward` 在触网前拒绝非法方法与路径。
+
 ## [0.30.1-alpha] - 2026-12-22
 
 ### 新增
