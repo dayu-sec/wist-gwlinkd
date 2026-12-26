@@ -3,6 +3,16 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.33.0-alpha] - 2026-12-27
+
+### 新增
+
+- 自动向中心申请 agent CA 中间证书：定期读取网关 `agent-ca.csr.pem` 并调用中心
+  `POST /api/v1/gateway/agent-ca` 签发带 `wist://gateway/<gateway_id>` 的中间 CA，
+  落盘为 `agent-ca.center.pem`（`0640`，属组与身份目录一致）；证书缺失、临近过期
+  （30 天内）或 `gateway_id` 不匹配时自动重签，失败按退避重试，并记录
+  `AgentCaSigned` / `AgentCaUpToDate` / `AgentCaSignFailed` 日志。
+
 ## [0.32.0-alpha] - 2026-12-26
 
 **弱口令字典下发（独立字典库 `wist-weak-passwords` 交付网关）与调查转发灯塔通道字段。**
