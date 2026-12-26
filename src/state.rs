@@ -386,14 +386,41 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// 保存长期身份（`register` / `renew` 后；原子写 + 0600）。
+/// 保存长期身份（`register` / `renew` 后；原子写）。
 ///
 /// 传**身份目录**（`Config::identity_dir`）—— 与 `state_dir` 里的锁 / 簿记分开。
+///
+/// 权限：`0640` + 属组 = 身份目录的属组（不是严格的 `0600`）。
+/// 为什么放松到属组可读：本网关的**办公灯塔**（`wist-light-ctrl` 容器，非 root）要复用
+/// 这张网关节点身份向中心拉测试许可；容器读不到 root 的 `0600`（也不能让它以 root 跑）。
+/// 放宽的上限就是**部署账号这一层**（身份目录由栈的部署账号创建，属组就是它）——
+/// 栈 owner 本来就能读栈里全部私钥；源码不向 others 开放。
 pub fn save_credential(identity_dir: &Path, credential: &StoredCredential) -> StateResult<()> {
     let text =
         serde_json::to_string_pretty(credential).source_err(StateReason::Json, "序列化凭据失败")?;
-    write_secret(&path_in(identity_dir, CREDENTIAL_FILE), &text)
+    let path = path_in(identity_dir, CREDENTIAL_FILE);
+    write_secret(&path, &text)?;
+    share_with_dir_group(&path);
+    Ok(())
 }
+
+/// 把文件属组设成所在目录的属组，并把模式收成 `0640`（见 [`save_credential`]）。
+///
+/// 失败只忽略：保持 `write_secret` 的 `0600`（旧口径）不影响 gwlinkd 自己读写。
+#[cfg(unix)]
+fn share_with_dir_group(path: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(parent) = path.parent() else { return };
+    let Ok(meta) = std::fs::metadata(parent) else {
+        return;
+    };
+    // root 才能 chgrp 到别的组；非 root 时通常目录组本来就是自己的组（无坏处）。
+    let _ = std::os::unix::fs::chown(path, None, Some(meta.gid()));
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640));
+}
+
+#[cfg(not(unix))]
+fn share_with_dir_group(_path: &Path) {}
 
 /// 长期身份的就位状态（区分「缺失」与「损坏」，不把损坏当缺失静默重置备）。
 #[derive(Debug, Clone, PartialEq)]
@@ -439,9 +466,13 @@ pub fn save_regist_token(state_dir: &Path, token: &str) -> StateResult<()> {
 pub const TRUST_BUNDLE_FILE: &str = "control-center.pem";
 
 /// 落盘中心信任锚（CA-S PEM）：接入物从页面来时可免预置。返回落盘路径。传**身份目录**。
+///
+/// 同样按目录属组可读（`0640`）：它是公开 CA，且办公灯塔的配置生成（`scripts/init-light.sh`、
+/// 非 root 的部署账号）要把它投影给容器。
 pub fn save_trust_bundle(identity_dir: &Path, pem: &str) -> StateResult<std::path::PathBuf> {
     let path = path_in(identity_dir, TRUST_BUNDLE_FILE);
     write_secret(&path, pem)?;
+    share_with_dir_group(&path);
     Ok(path)
 }
 
@@ -689,6 +720,38 @@ mod tests {
             credential_status(&dir),
             CredentialStatus::Present(credential)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 凭据要能被**部署账号**读（办公灯塔容器用）：`0640` + 属组 = 身份目录的属组。
+    #[cfg(unix)]
+    #[test]
+    fn credential_is_group_readable_with_identity_dir_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_dir("cred-share");
+        save_credential(&dir, &stored_credential()).expect("save");
+        let file_meta = std::fs::metadata(dir.join(CREDENTIAL_FILE)).expect("cred meta");
+        let dir_meta = std::fs::metadata(&dir).expect("dir meta");
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(file_meta.gid(), dir_meta.gid());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 中心信任锚（公开 CA）也要能被部署账号读：`0640` + 属组 = 身份目录的属组。
+    #[cfg(unix)]
+    #[test]
+    fn trust_bundle_is_group_readable_with_identity_dir_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = temp_dir("trust-share");
+        let path = save_trust_bundle(
+            &dir,
+            "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n",
+        )
+        .expect("save trust bundle");
+        let file_meta = std::fs::metadata(&path).expect("trust meta");
+        let dir_meta = std::fs::metadata(&dir).expect("dir meta");
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(file_meta.gid(), dir_meta.gid());
         let _ = std::fs::remove_dir_all(dir);
     }
 

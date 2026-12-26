@@ -3,6 +3,19 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- `gateway.agent-investigate` 转发新增 `probe_token` / `probe_id` / `lighthouses[]`（暴露面
+  灯塔通道字段，原样搬运给 agentd；`agent_id` 仍只进 URL）。
+- 长期身份凭据与中心信任锚落盘权限调整为 `0640` + 文件属组 = 身份目录属组（办公灯塔容器
+  以非 root 复用网关节点身份向中心拉取许可）；仍不向 others 开放，失败时保持 `0600`。
+
+### 测试
+
+- 更新转发载荷测试覆盖灯塔字段透传；新增身份凭据 / 信任锚属组可读与 `0640` 权限断言。
+
 ## [0.31.0-alpha] - 2026-12-23
 
 **网关控制台代理中继（中心管理面 → 本机 gateway-api）。**

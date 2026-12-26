@@ -192,6 +192,14 @@ pub struct InvestigateAgentPayload {
     /// 在飞时怎么办（`reject` / `queue`）；原样转给网关，缺省交由网关按 `reject`。
     #[serde(default)]
     pub on_busy: Option<String>,
+    /// 暴露面灯塔探测任务的取件号（由中心登记后随命令下发；仅 `exposure`）。
+    #[serde(default)]
+    pub probe_id: Option<String>,
+    #[serde(default)]
+    pub probe_token: Option<String>,
+    /// 暴露面灯塔地址 + 每台灯塔取件号（仅 `exposure`；网关侧逐项规范化后原样搬给 agentd）。
+    #[serde(default)]
+    pub lighthouses: Option<Vec<serde_json::Value>>,
 }
 
 impl InvestigateAgentPayload {
@@ -207,6 +215,9 @@ impl InvestigateAgentPayload {
             "max_seconds": self.max_seconds,
             "requested_by": &self.requested_by,
             "on_busy": &self.on_busy,
+            "probe_id": &self.probe_id,
+            "probe_token": &self.probe_token,
+            "lighthouses": &self.lighthouses,
         })
     }
 }
@@ -352,7 +363,7 @@ mod tests {
     #[test]
     fn investigate_payload_requires_ids_and_drops_agent_id_when_forwarded() {
         let payload: InvestigateAgentPayload = serde_json::from_str(
-            r#"{"command_id":"cmd-1","agent_id":"agent-1","topic":"disk","top":10,"on_busy":"queue"}"#,
+            r#"{"command_id":"cmd-1","agent_id":"agent-1","topic":"exposure","top":10,"on_busy":"queue","probe_id":"prb-1","probe_token":"plt-1","lighthouses":[{"lighthouse_id":"internal-X4","vantage_id":"internal-X4","kind":"internal","endpoint":"https://internal.example:19600","probe_id":"prb-1"}]}"#,
         )
         .expect("payload");
         let body = payload.forward_body();
@@ -361,9 +372,13 @@ mod tests {
             "agent_id 在 URL 里，不该再进 body"
         );
         assert_eq!(body["command_id"], "cmd-1");
-        assert_eq!(body["topic"], "disk");
+        assert_eq!(body["topic"], "exposure");
         assert_eq!(body["top"], 10);
         assert_eq!(body["on_busy"], "queue");
+        assert_eq!(body["probe_id"], "prb-1");
+        assert_eq!(body["probe_token"], "plt-1");
+        assert_eq!(body["lighthouses"][0]["lighthouse_id"], "internal-X4");
+        assert_eq!(body["lighthouses"][0]["probe_id"], "prb-1");
         // 中心不开放扫描路径：转给网关的 body 里它就是 null（网关拒绍非空值）。
         assert!(body["path"].is_null());
         assert!(body["requested_by"].is_null());
