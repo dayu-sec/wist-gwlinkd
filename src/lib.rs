@@ -37,6 +37,7 @@ pub mod task_log;
 pub mod tool_install;
 pub mod unlink;
 pub mod upgrade;
+pub mod weak_password_dictionary;
 pub mod wparse_env;
 pub mod wparse_relay;
 

@@ -3,10 +3,15 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.32.0-alpha] - 2026-12-26
+
+**弱口令字典下发（独立字典库 `wist-weak-passwords` 交付网关）与调查转发灯塔通道字段。**
 
 ### 新增
 
+- 弱口令字典下发：新增动作 `push-weak-password-dictionary`。gwlinkd 取独立字典库
+  `wist-weak-passwords` 的制品（带 CA-S 客户端，校验中心给的 sha256）→ 落投放目录 →
+  环回 `POST /api/v1/gateway/weak-password-dictionary` 交付网关；结果回执中心并落游标。
 - `gateway.agent-investigate` 转发新增 `probe_token` / `probe_id` / `lighthouses[]`（暴露面
   灯塔通道字段，原样搬运给 agentd；`agent_id` 仍只进 URL）。
 - 长期身份凭据与中心信任锚落盘权限调整为 `0640` + 文件属组 = 身份目录属组（办公灯塔容器

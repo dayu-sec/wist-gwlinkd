@@ -88,6 +88,9 @@ pub enum GwlinkdReason {
     /// 知识库包下发：把中心派下的 `wist-knowledge` 包落到投放目录并环回推进网关知识库。
     #[orion_error(identity = "biz.warp.gwlinkd.knowledge_package")]
     KnowledgePackage,
+    /// 弱口令字典下发：把独立字典库 `wist-weak-passwords` 制品环回推进网关。
+    #[orion_error(identity = "biz.warp.gwlinkd.weak_password_dictionary")]
+    WeakPasswordDictionary,
     /// 配置加载 / 校验（lift [`ConfigReason`]）。
     #[orion_error(identity = "biz.warp.gwlinkd.config")]
     Config,

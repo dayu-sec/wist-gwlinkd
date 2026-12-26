@@ -38,6 +38,7 @@ use wist_gwlinkd::upgrade::{
     RECOVERY_VERIFY_TIMEOUT, SelfUpdateTarget, UpgradeDriver, UpgradeReporter,
     settle_pending_self_update,
 };
+use wist_gwlinkd::weak_password_dictionary::WeakPasswordDictionaryClient;
 
 /// 运行期状态上报周期（秒）。
 const STATUS_INTERVAL_SECS: u64 = 30;
@@ -493,6 +494,14 @@ async fn run(
         ),
         None => None,
     };
+    // 「弱口令字典下发」：同环回面 + 同一信任锚，把独立字典库 wist-weak-passwords 写进网关。
+    let weak_password_dictionary_client = match config.gateway_self_endpoint.as_deref() {
+        Some(base) => Some(
+            WeakPasswordDictionaryClient::with_trust(base, config.gateway_self_ca.as_deref())
+                .map_err(|err| GwlinkdReason::system_error().err(err))?,
+        ),
+        None => None,
+    };
     // 「Agent 明细」环回拉取（机队运行态），再转报中心：同环回面 + 同一信任锚。
     let gateway_agents_client = match config.gateway_self_endpoint.as_deref() {
         Some(base) => Some(
@@ -888,6 +897,33 @@ async fn run(
                                     .await;
                                 }
                             }
+                        } else if intent == PlanIntent::PushWeakPasswordDictionary {
+                            // 「弱口令字典下发」：环回把独立字典库写进网关当前生效字典 —— 不重建网关。
+                            match &weak_password_dictionary_client {
+                                Some(pusher) => {
+                                    drive_weak_password_dictionary_push(
+                                        config, &client, pusher, &plan,
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    log::warn!(
+                                        "event=WeakPasswordDictionaryPushSkipped reason=no_gateway_self_endpoint plan_id={:?}",
+                                        plan.plan_id
+                                    );
+                                    finish_plan(
+                                        config,
+                                        &client,
+                                        &plan,
+                                        "failed",
+                                        "本机未配置 gateway_self_endpoint（无法环回交付网关）"
+                                            .to_string(),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
                         } else if intent == PlanIntent::Upgrade && to_version.is_empty() {
                             // 升级没有目标版本：**终态失败**并落游标。
                             // 中心按版本反查制品，留空就派生不出地址 —— 网关无事可做；不落游标
@@ -1227,6 +1263,7 @@ enum PlanIntent {
     PushAgentPackage,
     PushKnowledgePackage,
     PushApproverPackage,
+    PushWeakPasswordDictionary,
     Unsupported,
 }
 
@@ -1236,6 +1273,9 @@ fn plan_intent(action: &str) -> PlanIntent {
         wist_control::ACTION_PUSH_AGENT_PACKAGE => PlanIntent::PushAgentPackage,
         wist_control::ACTION_PUSH_KNOWLEDGE_PACKAGE => PlanIntent::PushKnowledgePackage,
         wist_control::ACTION_PUSH_APPROVER_PACKAGE => PlanIntent::PushApproverPackage,
+        wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY => {
+            PlanIntent::PushWeakPasswordDictionary
+        }
         _ => PlanIntent::Unsupported,
     }
 }
@@ -1594,6 +1634,134 @@ async fn deliver_knowledge_package(
     .await;
 
     // 投放目录是交付中转区：按数量清旧（保留数不低于本批目标数；失败也清）。
+    let keep = match config.agent_package_drop_keep {
+        Some(0) => Some(0),
+        Some(keep) => Some(keep.max(2)),
+        None => Some(DEFAULT_AGENT_PACKAGE_DROP_KEEP.max(2)),
+    };
+    prune_old_drops(drop_dir, keep).await;
+    outcome
+}
+
+/// 驱动一次「弱口令字典下发」：把独立字典库 `wist-weak-passwords` 制品环回推进网关，再回报中心。
+async fn drive_weak_password_dictionary_push(
+    config: &Config,
+    client: &CenterClient,
+    pusher: &WeakPasswordDictionaryClient,
+    plan: &wist_control::GatewayUpgradePlan,
+) {
+    let plan_id = plan.plan_id.clone().unwrap_or_else(|| "plan".to_string());
+    let to_version = plan.to_version.clone().unwrap_or_default();
+    let task = TaskLog::create(
+        &config.state_dir,
+        "push-weak-password-dictionary",
+        &plan_id,
+        serde_json::json!({
+            "to_version": to_version,
+            "artifact_url": plan.artifact_url,
+            "artifact_sha256": plan.artifact_sha256,
+        }),
+    );
+    if let Some(task) = &task {
+        task.event("run.start", None);
+    }
+    let (status, mut detail) =
+        match deliver_weak_password_dictionary(config, client, pusher, plan).await {
+            Ok(()) => {
+                log::info!(
+                    "event=WeakPasswordDictionaryPushed plan_id={plan_id} to_version={to_version}"
+                );
+                ("done", String::new())
+            }
+            Err(err) => {
+                log::error!(
+                    "event=WeakPasswordDictionaryPushFailed plan_id={plan_id} error={}",
+                    chain_one_line(&err)
+                );
+                ("failed", err.to_string())
+            }
+        };
+    let finished = finish_task_log(&task, status, &detail);
+    let (log_dir, task_id) = match &finished {
+        Some((dir, id)) => {
+            detail = append_log_dir(detail, dir);
+            (Some(dir.clone()), Some(id.clone()))
+        }
+        None => (None, None),
+    };
+    finish_plan(config, client, plan, status, detail, log_dir, task_id).await;
+}
+
+/// 取弱口令字典制品（gwlinkd 持中心信任）→ 落到投放目录 → 环回交付网关。
+async fn deliver_weak_password_dictionary(
+    config: &Config,
+    client: &CenterClient,
+    pusher: &WeakPasswordDictionaryClient,
+    plan: &wist_control::GatewayUpgradePlan,
+) -> GwlinkdResult<()> {
+    let artifact_url = plan.artifact_url.clone().ok_or_else(|| {
+        GwlinkdReason::WeakPasswordDictionary.err("中心未派生制品地址（该版本未发布？）")
+    })?;
+    let artifact_sha256 = plan.artifact_sha256.clone().ok_or_else(|| {
+        GwlinkdReason::WeakPasswordDictionary.err("中心未带制品摘要（artifact_sha256）")
+    })?;
+    let version = plan.to_version.clone().unwrap_or_default();
+    let drop_dir = config
+        .agent_package_drop_dir
+        .as_deref()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| {
+            GwlinkdReason::WeakPasswordDictionary.err("未配置 agent_package_drop_dir（投放目录）")
+        })?;
+    let container_dir = config
+        .agent_package_container_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| {
+            GwlinkdReason::WeakPasswordDictionary
+                .err("未配置 agent_package_container_dir（网关容器路径前缀）")
+        })?;
+    if !container_dir.starts_with('/') {
+        return Err(GwlinkdReason::WeakPasswordDictionary.err(format!(
+            "agent_package_container_dir 必须是网关容器内的绝对路径（当前：{container_dir}）"
+        )));
+    }
+    let outcome: GwlinkdResult<()> = async {
+        let bytes = wist_artifact::source::read_source_with_client(
+            &client.artifact_http_client(),
+            &artifact_url,
+            wist_artifact::source::MAX_ARTIFACT_BYTES,
+            wist_artifact::source::FETCH_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            GwlinkdReason::WeakPasswordDictionary.err(format!("取包失败 {artifact_url}: {err}"))
+        })?;
+        let expected = wist_artifact::digest::parse_digest(&artifact_sha256).map_err(|err| {
+            GwlinkdReason::WeakPasswordDictionary
+                .err(format!("中心给的摘要形态不对（{artifact_sha256}）：{err}"))
+        })?;
+        let actual = wist_artifact::digest::sha256_hex_bytes(&bytes);
+        if actual != expected {
+            return Err(GwlinkdReason::WeakPasswordDictionary
+                .err(format!("制品摘要不符：期望 {expected}，实得 {actual}")));
+        }
+        let filename =
+            safe_artifact_filename_with(&artifact_url, GwlinkdReason::WeakPasswordDictionary)?;
+        write_drop_file(drop_dir, &filename, bytes)
+            .await
+            .source_err(
+                GwlinkdReason::WeakPasswordDictionary,
+                format!("写投放文件失败 {}", drop_dir.join(&filename).display()),
+            )?;
+        let container_path = format!("{}/{}", container_dir.trim_end_matches('/'), filename);
+        pusher
+            .push(&container_path, &artifact_sha256, &version, &artifact_url)
+            .await?;
+        Ok(())
+    }
+    .await;
     let keep = match config.agent_package_drop_keep {
         Some(0) => Some(0),
         Some(keep) => Some(keep.max(2)),
@@ -3614,6 +3782,10 @@ mod tests {
         assert_eq!(
             plan_intent(wist_control::ACTION_PUSH_APPROVER_PACKAGE),
             PlanIntent::PushApproverPackage
+        );
+        assert_eq!(
+            plan_intent(wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY),
+            PlanIntent::PushWeakPasswordDictionary
         );
         for unknown in ["", "push-strategy-package", "upgrade ", "UPGRADE"] {
             assert_eq!(
