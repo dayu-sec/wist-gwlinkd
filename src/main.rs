@@ -602,6 +602,9 @@ async fn run(
     // 宿主侧依赖工具（gops / gx，装在 `$HOME/bin`）版本：启动探一次，之后定期刷新。
     let mut tool_versions = ToolVersions::detect(config.upgrader_program.as_deref()).await;
     let mut next_tool_probe_at = Instant::now() + Duration::from_secs(TOOL_VERSION_REFRESH_SECS);
+    // agent CA 中间证书（A 方案）：启动先同步一次，失败退避重试；之后定期检查有效期。
+    let mut next_agent_ca_at = Instant::now();
+    let mut agent_ca_backoff = Duration::ZERO;
 
     // 启动收尾：上次运行留下的「被判死」升级（升级器被中断，机器可能停在中间态）。
     // 放在循环外只做一次（这是「上一次运行」的遗留态，不是运行中会反复出现的东西）。
@@ -644,6 +647,44 @@ async fn run(
         if Instant::now() >= next_tool_probe_at {
             tool_versions = ToolVersions::detect(config.upgrader_program.as_deref()).await;
             next_tool_probe_at = Instant::now() + Duration::from_secs(TOOL_VERSION_REFRESH_SECS);
+        }
+
+        // 网关 agent CA 中间证书（中心 CA-G 背书）：把 stack 的 `agent-ca.csr.pem` 送签，
+        // 落 `agent-ca.center.pem`；网关签发 agent 证书时把它拼进链供共享灯塔验链。
+        if Instant::now() >= next_agent_ca_at {
+            match wist_gwlinkd::agent_ca::ensure_signed(config, &client).await {
+                Ok(wist_gwlinkd::agent_ca::SignedCaOutcome::NotApplicable(reason)) => {
+                    log::debug!("event=AgentCaSkipped reason=\"{reason}\"");
+                    next_agent_ca_at = Instant::now() + wist_gwlinkd::agent_ca::IDLE_CHECK_INTERVAL;
+                }
+                Ok(wist_gwlinkd::agent_ca::SignedCaOutcome::NoCsr) => {
+                    log::debug!("event=AgentCaSkipped reason=\"no_csr\"");
+                    next_agent_ca_at = Instant::now() + wist_gwlinkd::agent_ca::IDLE_CHECK_INTERVAL;
+                }
+                Ok(wist_gwlinkd::agent_ca::SignedCaOutcome::UpToDate {
+                    gateway_id,
+                    not_after,
+                }) => {
+                    agent_ca_backoff = Duration::ZERO;
+                    log::debug!(
+                        "event=AgentCaUpToDate gateway_id={gateway_id} not_after={not_after}"
+                    );
+                    next_agent_ca_at = Instant::now() + wist_gwlinkd::agent_ca::CHECK_INTERVAL;
+                }
+                Ok(wist_gwlinkd::agent_ca::SignedCaOutcome::Signed {
+                    gateway_id,
+                    not_after,
+                }) => {
+                    agent_ca_backoff = Duration::ZERO;
+                    log::info!("event=AgentCaSigned gateway_id={gateway_id} not_after={not_after}");
+                    next_agent_ca_at = Instant::now() + wist_gwlinkd::agent_ca::CHECK_INTERVAL;
+                }
+                Err(err) => {
+                    agent_ca_backoff = back_off(agent_ca_backoff);
+                    log::warn!("event=AgentCaSignFailed retry_in={agent_ca_backoff:?} error={err}");
+                    next_agent_ca_at = Instant::now() + agent_ca_backoff;
+                }
+            }
         }
 
         // 上一次是**自更新**（记录停在 `restarting`）→ 用当前编译版本核对并回执；

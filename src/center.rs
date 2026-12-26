@@ -17,8 +17,22 @@ use wist_control::{
 use crate::error::{CenterError, CenterReason, CenterResult};
 use crate::gateway_proxy::{ProxyRequest, ProxyResponse};
 
-/// 单次请求超时（避免中心/网关半死把常驻循环卡住）。
+/// 单次请求超时（避免中心/网关半死把常驻循环卡死）。
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 中心签回的网关 agent CA 中间证书（`POST /api/v1/gateway/agent-ca` 响应）。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SignedAgentCa {
+    pub gateway_id: String,
+    pub certificate_pem: String,
+    #[serde(default)]
+    pub not_before: Option<String>,
+    #[serde(default)]
+    pub not_after: Option<String>,
+    /// 签发它的中心 CA-G 根证书 PEM（可选，老中心不带）。
+    #[serde(default)]
+    pub root_certificate_pem: Option<String>,
+}
 
 /// 建 HTTP 客户端：带超时；给了 `trust_bundle`（PEM）则作为**自定义信任锚**（自签中心证书时必需）。
 pub fn build_http_client(trust_bundle: Option<&Path>) -> CenterResult<reqwest::Client> {
@@ -421,6 +435,22 @@ impl CenterClient {
             .await
             .source_raw_err(CenterReason::Http, "renew 请求失败")?;
         decode(response, "renew").await
+    }
+
+    /// 给本机网关的 agent CA 公钥签中间证书：`POST /api/v1/gateway/agent-ca`（mTLS）。
+    ///
+    /// 返回中心 CA-G 签的中间 CA 证书 PEM（`中心 CA-G → 网关 agent CA`）以及签发它的
+    /// 根证书 PEM（`root_certificate_pem`）。
+    pub async fn sign_agent_ca(&self, csr_pem: &str) -> CenterResult<SignedAgentCa> {
+        let url = format!("{}/api/v1/gateway/agent-ca", self.endpoint);
+        let response = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({ "csr_pem": csr_pem }))
+            .send()
+            .await
+            .source_raw_err(CenterReason::Http, "agent-ca 签名请求失败")?;
+        decode(response, "agent-ca").await
     }
 
     /// 取升级目标：`GET /api/v1/gateway/upgrade-plan?gateway_id=&platform=`（客户端证书 mTLS 鉴权）。
