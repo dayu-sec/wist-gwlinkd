@@ -3,6 +3,13 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.34.0-alpha] - 2026-12-27
+
+### 新增
+
+- 网关状态上报携带 `X-Wist-Light-Enabled` 请求头：解析网关自述面的 `light_enabled`（缺省 `true`），
+  让中心按网关运行态控制办公灯塔是否入队/拒绝拉取。
+
 ## [0.33.0-alpha] - 2026-12-27
 
 ### 新增
