@@ -10,6 +10,10 @@ use orion_error::prelude::*;
 
 use crate::error::{CenterReason, CenterResult};
 
+fn default_true() -> bool {
+    true
+}
+
 /// 网关自述状态（对应模型 `GatewaySelfState`）。
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct GatewaySelfState {
@@ -18,6 +22,9 @@ pub struct GatewaySelfState {
     // 网关**对外基址**（对外域名）；老版本网关不带这个键 → `default` 兑底（`None`）。
     #[serde(default)]
     pub public_base_url: Option<String>,
+    /// 办公灯塔运行态开关；老网关不带这个键 → 默认开启。
+    #[serde(default = "default_true")]
+    pub light_enabled: bool,
     pub collected_at: wist_control::DateTime,
     pub store_healthy: bool,
     pub agent_count: i64,
@@ -157,6 +164,7 @@ mod tests {
         let legacy = r#"{"gateway_id":"gw-1","version":"0.1.24","collected_at":"2026-10-04T00:00:00Z","store_healthy":true,"agent_count":0,"last_error":null}"#;
         let state: GatewaySelfState = serde_json::from_str(legacy).expect("老自述面应可解");
         assert_eq!(state.public_base_url, None);
+        assert!(state.light_enabled, "老网关缺省视为开启");
     }
 
     #[test]
@@ -165,6 +173,7 @@ mod tests {
             gateway_id: "gw-1".into(),
             version: "0.1.15".into(),
             public_base_url: None,
+            light_enabled: true,
             collected_at: wist_control::DateTime::now(),
             store_healthy: false,
             agent_count: 0,

@@ -1176,7 +1176,13 @@ async fn run(
                     .map(|bytes| bytes as i64),
                 reported_at: DateTime::now(),
             };
-            match client.report_status(&payload).await {
+            match client
+                .report_status(
+                    &payload,
+                    self_state.as_ref().map(|state| state.light_enabled),
+                )
+                .await
+            {
                 Ok(accepted) => {
                     status_backoff = Duration::ZERO;
                     linkd_state = STATE_LINKED.to_string();

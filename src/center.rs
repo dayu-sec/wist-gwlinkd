@@ -383,12 +383,17 @@ impl CenterClient {
     pub async fn report_status(
         &self,
         payload: &ReportGatewayStatus,
+        light_enabled: Option<bool>,
     ) -> CenterResult<GatewayStatusAccepted> {
         let url = format!("{}/api/v1/gateway/status", self.endpoint);
-        let response = self
-            .http
-            .post(url)
-            .json(payload)
+        let mut request = self.http.post(url).json(payload);
+        if let Some(enabled) = light_enabled {
+            request = request.header(
+                "X-Wist-Light-Enabled",
+                if enabled { "true" } else { "false" },
+            );
+        }
+        let response = request
             .send()
             .await
             .source_raw_err(CenterReason::Http, "status 请求失败")?;
@@ -750,7 +755,7 @@ mod tests {
         .await;
         let client = CenterClient::new(endpoint);
         let err = client
-            .report_status(&status_payload())
+            .report_status(&status_payload(), None)
             .await
             .expect_err("must fail");
         assert!(err.is_unauthorized(), "{err}");
@@ -768,7 +773,7 @@ mod tests {
         let endpoint = one_shot_server("500 Internal Server Error", r#"{"error":"boom"}"#).await;
         let client = CenterClient::new(endpoint);
         let err = client
-            .report_status(&status_payload())
+            .report_status(&status_payload(), None)
             .await
             .expect_err("must fail");
         assert!(!err.is_unauthorized(), "{err}");
@@ -785,7 +790,7 @@ mod tests {
         .await;
         let client = CenterClient::new(endpoint);
         client
-            .report_status(&status_payload())
+            .report_status(&status_payload(), None)
             .await
             .expect("report");
 
@@ -811,7 +816,7 @@ mod tests {
         .await;
         let client = CenterClient::new(endpoint);
         let accepted = client
-            .report_status(&status_payload())
+            .report_status(&status_payload(), None)
             .await
             .expect("report");
         let desired = accepted.desired_business_identity.expect("desired");
@@ -828,7 +833,7 @@ mod tests {
         .await;
         let client = CenterClient::new(endpoint);
         let accepted = client
-            .report_status(&status_payload())
+            .report_status(&status_payload(), None)
             .await
             .expect("report");
         assert!(accepted.desired_business_identity.is_none());
