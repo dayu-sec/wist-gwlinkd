@@ -91,6 +91,9 @@ pub enum GwlinkdReason {
     /// 弱口令字典下发：把独立字典库 `wist-weak-passwords` 制品环回推进网关。
     #[orion_error(identity = "biz.warp.gwlinkd.weak_password_dictionary")]
     WeakPasswordDictionary,
+    /// 证书下发：把中心公开证书（CA 根）核对指纹后落到本机身份目录。
+    #[orion_error(identity = "biz.warp.gwlinkd.certificate")]
+    Certificate,
     /// 配置加载 / 校验（lift [`ConfigReason`]）。
     #[orion_error(identity = "biz.warp.gwlinkd.config")]
     Config,

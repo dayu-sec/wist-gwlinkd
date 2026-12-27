@@ -13,6 +13,7 @@
 pub mod agent_ca;
 pub mod agent_package;
 pub mod center;
+pub mod certificate;
 pub mod config;
 pub mod deps;
 pub mod docker_runtime;

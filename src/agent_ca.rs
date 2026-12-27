@@ -90,7 +90,7 @@ fn parse_signed_ca(pem: &str) -> Option<(Option<String>, i64)> {
 }
 
 /// 原子写（先临时文件再 rename），权限 `0640` + 属组 = 目标文件所在目录的属组。
-fn write_cert_atomic(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_cert_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

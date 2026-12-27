@@ -965,6 +965,9 @@ async fn run(
                                     .await;
                                 }
                             }
+                        } else if intent == PlanIntent::PushCertificate {
+                            // 「证书下发」：把中心公开证书（CA 根）核对指纹后落到宿主身份目录，不重建网关。
+                            drive_certificate_push(config, &client, &plan).await;
                         } else if intent == PlanIntent::Upgrade && to_version.is_empty() {
                             // 升级没有目标版本：**终态失败**并落游标。
                             // 中心按版本反查制品，留空就派生不出地址 —— 网关无事可做；不落游标
@@ -1311,6 +1314,7 @@ enum PlanIntent {
     PushKnowledgePackage,
     PushApproverPackage,
     PushWeakPasswordDictionary,
+    PushCertificate,
     Unsupported,
 }
 
@@ -1323,6 +1327,7 @@ fn plan_intent(action: &str) -> PlanIntent {
         wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY => {
             PlanIntent::PushWeakPasswordDictionary
         }
+        wist_control::ACTION_PUSH_CERTIFICATE => PlanIntent::PushCertificate,
         _ => PlanIntent::Unsupported,
     }
 }
@@ -1690,7 +1695,85 @@ async fn deliver_knowledge_package(
     outcome
 }
 
-/// 驱动一次「弱口令字典下发」：把独立字典库 `wist-weak-passwords` 制品环回推进网关，再回报中心。
+/// 驱动一次「证书下发」：把中心派的公开证书（CA 根）核对指纹后落到本机身份目录，再回报中心。
+async fn drive_certificate_push(
+    config: &Config,
+    client: &CenterClient,
+    plan: &wist_control::GatewayUpgradePlan,
+) {
+    let plan_id = plan.plan_id.clone().unwrap_or_else(|| "plan".to_string());
+    let kind = plan.component.clone().unwrap_or_default();
+    let fingerprint = plan.to_version.clone().unwrap_or_default();
+    let task = TaskLog::create(
+        &config.state_dir,
+        "push-certificate",
+        &plan_id,
+        serde_json::json!({
+            "certificate_kind": kind,
+            "fingerprint_sha256": fingerprint,
+        }),
+    );
+    if let Some(task) = &task {
+        task.event("run.start", None);
+    }
+    let outcome = match plan.certificate_pem.as_deref() {
+        None => Err(GwlinkdReason::Certificate.err(format!(
+            "中心未带证书载荷（类型 `{kind}`；中心未配该 CA 或类型不支持）"
+        ))),
+        Some(pem) => {
+            wist_gwlinkd::certificate::apply(config.identity_dir(), &kind, pem, Some(&fingerprint))
+        }
+    };
+    let (status, mut detail) = match outcome {
+        Ok(outcome) => {
+            log::info!(
+                "event=CertificatePushed plan_id={plan_id} kind={kind} detail={}",
+                outcome.detail()
+            );
+            ("done", outcome.detail())
+        }
+        Err(err) => {
+            log::error!(
+                "event=CertificatePushFailed plan_id={plan_id} kind={kind} error={}",
+                chain_one_line(&err)
+            );
+            ("failed", err.to_string())
+        }
+    };
+    let finished = finish_task_log(&task, status, &detail);
+    let (log_dir, task_id) = match &finished {
+        Some((dir, id)) => {
+            detail = append_log_dir(detail, dir);
+            (Some(dir.clone()), Some(id.clone()))
+        }
+        None => (None, None),
+    };
+    finish_plan(config, client, plan, status, detail, log_dir, task_id).await;
+}
+
+/// 「证书下发」计划（公开证书 PEM + 指纹）。
+#[cfg(test)]
+fn certificate_plan(
+    kind: &str,
+    pem: Option<&str>,
+    fingerprint: Option<&str>,
+) -> wist_control::GatewayUpgradePlan {
+    wist_control::GatewayUpgradePlan {
+        gateway_id: "gw-1".into(),
+        has_plan: true,
+        plan_id: Some("plan-cert-1".into()),
+        component: Some(kind.into()),
+        to_version: fingerprint.map(str::to_string),
+        artifact_url: None,
+        action: Some(wist_control::ACTION_PUSH_CERTIFICATE.into()),
+        artifact_sha256: None,
+        artifacts: Vec::new(),
+        activate: None,
+        certificate_pem: pem.map(str::to_string),
+    }
+}
+
+/// 「弱口令字典下发」：把独立字典库 `wist-weak-passwords` 制品环回推进网关，再回报中心。
 async fn drive_weak_password_dictionary_push(
     config: &Config,
     client: &CenterClient,
@@ -3728,6 +3811,7 @@ mod tests {
             artifact_sha256: sha.map(str::to_string),
             artifacts: Vec::new(),
             activate: Some(activate),
+            certificate_pem: None,
         }
     }
 
@@ -3808,6 +3892,299 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// 「弱口令字典下发」计划：单制品（独立字典库，无平台）+ 版本随交付带过。
+    fn weak_password_plan(
+        url: Option<&str>,
+        sha: Option<&str>,
+    ) -> wist_control::GatewayUpgradePlan {
+        wist_control::GatewayUpgradePlan {
+            gateway_id: "gw-1".into(),
+            has_plan: true,
+            plan_id: Some("plan-weak-1".into()),
+            component: Some("wist-weak-passwords".into()),
+            to_version: Some("0.1.0".into()),
+            artifact_url: url.map(str::to_string),
+            action: Some(wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY.into()),
+            artifact_sha256: sha.map(str::to_string),
+            artifacts: Vec::new(),
+            activate: None,
+            certificate_pem: None,
+        }
+    }
+
+    /// 弱口令字典下发：gwlinkd 取包 → 校验摘要 → 写入投放目录 → 环回交付网关（带版本/来源）→
+    /// 回报中心 `done` + 落游标。
+    #[tokio::test]
+    async fn drive_weak_password_dictionary_push_delivers_payload_and_reports() {
+        let dir = temp_dir("weak-password-push");
+        let payload = b"fake-weak-passwords-package-bytes".to_vec();
+        let digest = wist_artifact::digest::sha256_hex_bytes(&payload);
+        let artifact_base = serve_artifact(payload.clone()).await;
+        let artifact_url = format!("{artifact_base}/wist-weak-passwords-0.1.0.tar.gz");
+
+        let (gw_base, rx) = one_shot_gateway(
+            "200 OK",
+            r#"{"sha256":"43eeddbd3868936e9412c9e30543225e79433538cfb4599e60670ed3ee569c43","entries":2,"size":16,"version":"0.1.0"}"#,
+        )
+        .await;
+        let stub = Arc::new(Mutex::new(Stub::default()));
+        let client = CenterClient::new(serve_center(Arc::clone(&stub)).await);
+
+        let drop_dir = dir.join("packages");
+        let mut config = test_config(&dir, client.endpoint().to_string());
+        config.gateway_self_endpoint = Some(gw_base.clone());
+        config.agent_package_drop_dir = Some(drop_dir.clone());
+        config.agent_package_container_dir = Some("/packages".into());
+
+        let plan = weak_password_plan(Some(&artifact_url), Some(&digest));
+        let pusher = WeakPasswordDictionaryClient::new(gw_base);
+        drive_weak_password_dictionary_push(&config, &client, &pusher, &plan).await;
+
+        let dropped = drop_dir.join("wist-weak-passwords-0.1.0.tar.gz");
+        assert_eq!(
+            std::fs::read(&dropped).unwrap_or_else(|err| panic!("{}: {err}", dropped.display())),
+            payload,
+            "取到的字节落到投放目录"
+        );
+
+        let request = rx.await.expect("gateway captured");
+        assert!(
+            request.starts_with("POST /api/v1/gateway/weak-password-dictionary "),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"source\":\"/packages/wist-weak-passwords-0.1.0.tar.gz\""),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!("\"sha256\":\"{digest}\"")),
+            "{request}"
+        );
+        assert!(request.contains("\"version\":\"0.1.0\""), "{request}");
+        assert!(
+            request.contains(&format!("\"origin\":\"{artifact_url}\"")),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"requested_by\":\"wist-gwlinkd\""),
+            "{request}"
+        );
+
+        let reports = stub.lock().unwrap().reports.clone();
+        assert_eq!(reports.len(), 1, "one upgrade-result report");
+        assert!(reports[0].contains("\"status\":\"done\""), "{}", reports[0]);
+        assert!(
+            reports[0].contains("\"work_id\":\"plan-weak-1\""),
+            "{}",
+            reports[0]
+        );
+        let cursor = wist_gwlinkd::state::load_upgrade_cursor(&dir);
+        assert_eq!(cursor.last_plan_id.as_deref(), Some("plan-weak-1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 弱口令字典下发的前置条件：缺地址 / 缺摘要 / 缺投放配置 / 相对容器路径都要早失败。
+    #[tokio::test]
+    async fn deliver_weak_password_dictionary_requires_url_digest_and_drop_config() {
+        let dir = temp_dir("weak-password-missing");
+        let mut config = test_config(&dir, "http://127.0.0.1:9".to_string());
+        config.agent_package_drop_dir = Some(dir.join("packages"));
+        config.agent_package_container_dir = Some("/packages".into());
+        let client = CenterClient::new("http://127.0.0.1:9".to_string());
+        let pusher = WeakPasswordDictionaryClient::new("http://127.0.0.1:9");
+
+        let err = deliver_weak_password_dictionary(
+            &config,
+            &client,
+            &pusher,
+            &weak_password_plan(None, Some(&"0".repeat(64))),
+        )
+        .await
+        .expect_err("missing url must fail");
+        assert!(err.to_string().contains("制品地址"), "{err}");
+
+        let err = deliver_weak_password_dictionary(
+            &config,
+            &client,
+            &pusher,
+            &weak_password_plan(Some("http://127.0.0.1:9/d.tar.gz"), None),
+        )
+        .await
+        .expect_err("missing digest must fail");
+        assert!(err.to_string().contains("摘要"), "{err}");
+
+        let mut no_drop = config.clone();
+        no_drop.agent_package_drop_dir = None;
+        let err = deliver_weak_password_dictionary(
+            &no_drop,
+            &client,
+            &pusher,
+            &weak_password_plan(Some("http://127.0.0.1:9/d.tar.gz"), Some(&"0".repeat(64))),
+        )
+        .await
+        .expect_err("missing drop dir must fail");
+        assert!(err.to_string().contains("投放目录"), "{err}");
+
+        let mut no_container = config.clone();
+        no_container.agent_package_container_dir = None;
+        let err = deliver_weak_password_dictionary(
+            &no_container,
+            &client,
+            &pusher,
+            &weak_password_plan(Some("http://127.0.0.1:9/d.tar.gz"), Some(&"0".repeat(64))),
+        )
+        .await
+        .expect_err("missing container dir must fail");
+        assert!(err.to_string().contains("容器路径前缀"), "{err}");
+
+        let mut relative = config.clone();
+        relative.agent_package_container_dir = Some("packages".into());
+        let err = deliver_weak_password_dictionary(
+            &relative,
+            &client,
+            &pusher,
+            &weak_password_plan(Some("http://127.0.0.1:9/d.tar.gz"), Some(&"0".repeat(64))),
+        )
+        .await
+        .expect_err("relative container dir must fail");
+        assert!(err.to_string().contains("绝对路径"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 交付失败：回报 `failed` + 落游标（同一份计划不每轮重试），且不把坏摘要的包落盘。
+    #[tokio::test]
+    async fn drive_weak_password_dictionary_push_reports_failure_on_bad_digest() {
+        let dir = temp_dir("weak-password-digest");
+        let payload = b"weak-password-bytes".to_vec();
+        let artifact_base = serve_artifact(payload).await;
+        let artifact_url = format!("{artifact_base}/wist-weak-passwords-0.1.0.tar.gz");
+
+        let (gw_base, _rx) = one_shot_gateway("200 OK", "{}").await;
+        let stub = Arc::new(Mutex::new(Stub::default()));
+        let client = CenterClient::new(serve_center(Arc::clone(&stub)).await);
+
+        let drop_dir = dir.join("packages");
+        let mut config = test_config(&dir, client.endpoint().to_string());
+        config.gateway_self_endpoint = Some(gw_base.clone());
+        config.agent_package_drop_dir = Some(drop_dir.clone());
+        config.agent_package_container_dir = Some("/packages".into());
+
+        let plan = weak_password_plan(Some(&artifact_url), Some(&"0".repeat(64)));
+        let pusher = WeakPasswordDictionaryClient::new(gw_base);
+        drive_weak_password_dictionary_push(&config, &client, &pusher, &plan).await;
+
+        let reports = stub.lock().unwrap().reports.clone();
+        assert_eq!(reports.len(), 1, "one upgrade-result report");
+        assert!(
+            reports[0].contains("\"status\":\"failed\""),
+            "{}",
+            reports[0]
+        );
+        assert!(
+            reports[0].contains("摘要不符"),
+            "失败回执要带上可诊断的原因：{}",
+            reports[0]
+        );
+        assert!(!drop_dir.join("wist-weak-passwords-0.1.0.tar.gz").exists());
+        let cursor = wist_gwlinkd::state::load_upgrade_cursor(&dir);
+        assert_eq!(cursor.last_plan_id.as_deref(), Some("plan-weak-1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 证书下发：中心公开证书核对指纹 → 落到身份目录 → 回执 done + 落游标；
+    /// 指纹不符回执 failed 且不改已落盘文件。
+    #[tokio::test]
+    async fn drive_certificate_push_writes_cert_and_reports() {
+        let dir = temp_dir("cert-push");
+        let identity_dir = dir.join("identity").join("gwlinkd");
+        std::fs::create_dir_all(&identity_dir).expect("identity dir");
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Center CA G".to_string());
+        let cert = params.self_signed(&key).expect("cert");
+        let pem = cert.pem();
+        let fp = wist_gwlinkd::certificate::certificate_fingerprint_sha256(&pem).expect("fp");
+
+        let stub = Arc::new(Mutex::new(Stub::default()));
+        let client = CenterClient::new(serve_center(Arc::clone(&stub)).await);
+        let mut config = test_config(&dir, client.endpoint().to_string());
+        config.identity_dir = Some(identity_dir.clone());
+
+        let plan = certificate_plan("center-ca-g", Some(&pem), Some(&fp));
+        drive_certificate_push(&config, &client, &plan).await;
+
+        let path = identity_dir.join("gateway-client-ca.pem");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("cert file").trim(),
+            pem.trim()
+        );
+        let reports = stub.lock().unwrap().reports.clone();
+        assert_eq!(reports.len(), 1, "one upgrade-result report");
+        assert!(reports[0].contains("\"status\":\"done\""), "{}", reports[0]);
+        assert!(
+            reports[0].contains("\"work_id\":\"plan-cert-1\""),
+            "{}",
+            reports[0]
+        );
+        assert_eq!(
+            wist_gwlinkd::state::load_upgrade_cursor(&dir)
+                .last_plan_id
+                .as_deref(),
+            Some("plan-cert-1")
+        );
+
+        // 指纹不符：回执 failed，不覆盖已落盘证书。
+        let bad = certificate_plan("center-ca-g", Some(&pem), Some(&"0".repeat(64)));
+        drive_certificate_push(&config, &client, &bad).await;
+        let reports = stub.lock().unwrap().reports.clone();
+        assert_eq!(reports.len(), 2);
+        assert!(
+            reports[1].contains("\"status\":\"failed\""),
+            "{}",
+            reports[1]
+        );
+        assert!(
+            reports[1].contains("指纹不符"),
+            "失败原因可诊断：{}",
+            reports[1]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("cert file").trim(),
+            pem.trim(),
+            "指纹不符时不得覆盖已有证书"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 证书下发：中心没带证书载荷（未配该 CA / 类型不支持）→ 回执 failed，不落文件。
+    #[tokio::test]
+    async fn drive_certificate_push_reports_failure_without_payload() {
+        let dir = temp_dir("cert-push-empty");
+        let identity_dir = dir.join("identity").join("gwlinkd");
+        std::fs::create_dir_all(&identity_dir).expect("identity dir");
+        let stub = Arc::new(Mutex::new(Stub::default()));
+        let client = CenterClient::new(serve_center(Arc::clone(&stub)).await);
+        let mut config = test_config(&dir, client.endpoint().to_string());
+        config.identity_dir = Some(identity_dir.clone());
+
+        let plan = certificate_plan("center-ca-s", None, None);
+        drive_certificate_push(&config, &client, &plan).await;
+
+        let reports = stub.lock().unwrap().reports.clone();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].contains("\"status\":\"failed\""),
+            "{}",
+            reports[0]
+        );
+        assert!(reports[0].contains("未带证书载荷"), "{}", reports[0]);
+        assert!(!identity_dir.join("control-center.pem").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 动作分派：**未知动作绝不回落成 `upgrade`**。
     ///
     /// 防的是 2026-10-18 的事故形态：旧版本把 `push-knowledge-package` 当成升级，拿知识库包跑 gops。
@@ -3833,6 +4210,10 @@ mod tests {
         assert_eq!(
             plan_intent(wist_control::ACTION_PUSH_WEAK_PASSWORD_DICTIONARY),
             PlanIntent::PushWeakPasswordDictionary
+        );
+        assert_eq!(
+            plan_intent(wist_control::ACTION_PUSH_CERTIFICATE),
+            PlanIntent::PushCertificate
         );
         for unknown in ["", "push-strategy-package", "upgrade ", "UPGRADE"] {
             assert_eq!(
@@ -3891,6 +4272,7 @@ mod tests {
             artifact_sha256: sha.map(str::to_string),
             artifacts: Vec::new(),
             activate: None,
+            certificate_pem: None,
         }
     }
 

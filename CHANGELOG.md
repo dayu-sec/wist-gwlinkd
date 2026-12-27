@@ -3,6 +3,14 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.35.0-alpha] - 2026-12-27
+
+### 新增
+
+- 支持「证书下发」计划（`push-certificate`）：核对 `to_version`（证书 DER 指纹）后把中心公开证书
+  原子落到身份目录（`center-ca-g` → `gateway-client-ca.pem`；`center-ca-s` → `control-center.pem`），
+  幂等、指纹不符不覆盖，并回报中心。
+
 ## [0.34.0-alpha] - 2026-12-27
 
 ### 新增
