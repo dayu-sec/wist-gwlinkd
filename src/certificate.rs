@@ -6,7 +6,10 @@
 //!
 //! 落盘位置（相对 `identity_dir`）：
 //!   - `center-ca-g` → `gateway-client-ca.pem`（中心 CA-G 根；共享灯塔验 agent 证书链的信任锚）
-//!   - `center-ca-s` → `control-center.pem`（中心服务端 CA / TLS 信任锚）
+//!
+//! **不接 `center-ca-s`（中心服务端 CA / `control-center.pem`）**：中心 TLS 的信任锚是
+//! 接入（link / onboard）时建立的现场事实，不由发布计划下发（细节见
+//! `wist_control::CERTIFICATE_KINDS` 的说明）；旧中心派来这类计划按未知类型 `failed`。
 //!
 //! 只收**公开证书**：私钥 / 节点凭据不走这条通道（那是注册 / 签发，不是分发）。
 
@@ -19,18 +22,13 @@ use crate::error::{GwlinkdReason, GwlinkdResult};
 
 /// 证书类型：中心 CA-G 根（与 `wist_control::CERTIFICATE_KIND_CENTER_CA_G` 同值）。
 pub const CERT_CENTER_CA_G: &str = "center-ca-g";
-/// 证书类型：中心服务端 CA（与 `wist_control::CERTIFICATE_KIND_CENTER_CA_S` 同值）。
-pub const CERT_CENTER_CA_S: &str = "center-ca-s";
 /// 中心 CA-G 根在身份目录里的文件名。
 pub const GATEWAY_CLIENT_CA_FILE: &str = "gateway-client-ca.pem";
-/// 中心服务端 CA 在身份目录里的文件名（与 gwlinkd `trust_bundle` 同处）。
-pub const CONTROL_CENTER_CA_FILE: &str = "control-center.pem";
 
-/// 证书类型 → 落盘文件名；未知类型返回 `None`。
+/// 证书类型 → 落盘文件名；未知类型（含不再支持的 `center-ca-s`）返回 `None`。
 pub fn destination_file_name(kind: &str) -> Option<&'static str> {
     match kind {
         CERT_CENTER_CA_G => Some(GATEWAY_CLIENT_CA_FILE),
-        CERT_CENTER_CA_S => Some(CONTROL_CENTER_CA_FILE),
         _ => None,
     }
 }
@@ -172,10 +170,8 @@ mod tests {
             destination_file_name(CERT_CENTER_CA_G),
             Some("gateway-client-ca.pem")
         );
-        assert_eq!(
-            destination_file_name(CERT_CENTER_CA_S),
-            Some("control-center.pem")
-        );
+        // 中心服务端 CA 不走发布计划下发（落盘仍在 trust_bundle 路径，由接入 / localize 管理）。
+        assert_eq!(destination_file_name("center-ca-s"), None);
         assert_eq!(destination_file_name("unknown"), None);
     }
 
@@ -217,10 +213,12 @@ mod tests {
     #[test]
     fn rejects_unknown_kind_and_empty_payload() {
         let dir = temp_dir("invalid");
-        let (pem, _) = self_signed_cert("Center CA S");
+        let (pem, _) = self_signed_cert("Center CA G");
         let err = apply(&dir, "unknown", &pem, None).expect_err("unknown kind");
         assert!(err.to_string().contains("未知证书类型"), "{err}");
-        let err = apply(&dir, CERT_CENTER_CA_S, "   ", None).expect_err("empty pem");
+        let err = apply(&dir, "center-ca-s", &pem, None).expect_err("ca-s no longer pushed");
+        assert!(err.to_string().contains("未知证书类型"), "{err}");
+        let err = apply(&dir, CERT_CENTER_CA_G, "   ", None).expect_err("empty pem");
         assert!(err.to_string().contains("未带证书载荷"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }

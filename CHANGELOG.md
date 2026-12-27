@@ -3,6 +3,13 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.36.0-alpha] - 2026-12-27
+
+### 变更
+
+- 「证书下发」（`push-certificate`）只接 `center-ca-g` → `gateway-client-ca.pem`：不再接受
+  `center-ca-s`（中心服务端 CA）—— 收到按未知证书类型回执 `failed`，不会触碰 `control-center.pem`。
+
 ## [0.35.0-alpha] - 2026-12-27
 
 ### 新增

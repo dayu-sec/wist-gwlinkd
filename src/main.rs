@@ -4170,7 +4170,7 @@ mod tests {
         let mut config = test_config(&dir, client.endpoint().to_string());
         config.identity_dir = Some(identity_dir.clone());
 
-        let plan = certificate_plan("center-ca-s", None, None);
+        let plan = certificate_plan("center-ca-g", None, None);
         drive_certificate_push(&config, &client, &plan).await;
 
         let reports = stub.lock().unwrap().reports.clone();
@@ -4181,7 +4181,7 @@ mod tests {
             reports[0]
         );
         assert!(reports[0].contains("未带证书载荷"), "{}", reports[0]);
-        assert!(!identity_dir.join("control-center.pem").exists());
+        assert!(!identity_dir.join("gateway-client-ca.pem").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
