@@ -859,6 +859,7 @@ mod tests {
             gateway_id: "gw-1".into(),
             instance_id: "gw-1/boot-1".into(),
             public_base_url: Some("https://gw.example.com".into()),
+            deployment_mode: Some("self".into()),
             version: "0.1.15".into(),
             gops_version: None,
             gx_version: None,

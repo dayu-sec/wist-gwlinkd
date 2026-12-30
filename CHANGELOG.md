@@ -3,6 +3,14 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.37.0-alpha] - 2026-12-30
+
+### 新增
+
+- 状态上报跟随网关自述面的 `deployment_mode` 字段一并上报中心（`platform` / `self`）；
+  老网关不带该字段时保持缺省，不影响上报。
+- 依赖 `wist-control` 0.29.1。
+
 ## [0.36.0-alpha] - 2026-12-27
 
 ### 变更

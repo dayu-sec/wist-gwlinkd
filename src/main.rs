@@ -1117,6 +1117,9 @@ async fn run(
                 public_base_url: self_state
                     .as_ref()
                     .and_then(|state| state.public_base_url.clone()),
+                deployment_mode: self_state
+                    .as_ref()
+                    .and_then(|state| state.deployment_mode.clone()),
                 // 报的是**网关（容器）版本** —— 这条状态描述的是网关；gwlinkd 自己的版本在
                 // 下面的 `gwlinkd_version`（两者用途不同：一个看栈，一个看宿主常驻）。
                 version: gateway_version,
