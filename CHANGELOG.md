@@ -3,6 +3,15 @@
 本文件记录 `wist-gwlinkd` 的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.38.0-alpha] - 2027-01-02
+
+### 新增
+
+- 新增控制命令 wire kind `fact-refresh-agent`：把中心下发的「发现快照立即重采」
+  环回 `POST` 到网关 gateway-plane 的 `/api/v1/gateway/agents/{agent_id}/fact-refresh`
+  （复用迁出通道的搬运路径，`command_id` 由中心铸并透传；需配套 `wist-gateway`
+  ≥ 0.105.0-alpha）。
+
 ## [0.37.0-alpha] - 2026-12-30
 
 ### 新增
