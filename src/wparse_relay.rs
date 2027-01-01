@@ -204,6 +204,18 @@ pub async fn run(
                     "investigate-agent" => {
                         run_investigate_agent(&config, &command, task.as_deref()).await
                     }
+                    // 发现快照立即重采（`refresh_facts`）：也与迁出通道同一条搬运路径，
+                    // 环回 POST 到网关 gateway-plane 的 `…/agents/{id}/fact-refresh`。
+                    "fact-refresh-agent" => {
+                        run_agent_channel(
+                            &config,
+                            &command,
+                            task.as_deref(),
+                            "fact-refresh-agent",
+                            "fact-refresh",
+                        )
+                        .await
+                    }
                     _ => execute_control(&config, &command, task.as_deref()).await,
                 }
             }
